@@ -8,7 +8,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use claude_connector::{
-    ClaudeConnectorConfig, ConfigError, LeaseCallerConfig, load_config, write_config,
+    ClaudeAuth, ClaudeConnectorConfig, ConfigError, LeaseCallerConfig, load_config, write_config,
 };
 use cultcache_rs::{CultCache, DatabaseEntry, SingleFileMessagePackBackingStore};
 use model_connector::{CallerConfig, LeaseTurn};
@@ -53,6 +53,7 @@ fn valid() -> ClaudeConnectorConfig {
         instance: "persona-a".to_string(),
         token_credential: "claude-token".to_string(),
         handle_secret_credential: "claude-handle-secret".to_string(),
+        auth: ClaudeAuth::OAuthToken,
         deadline_ms: 600_000,
         max_line_bytes: 4 << 20,
         max_total_bytes: 64 << 20,

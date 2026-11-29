@@ -17,7 +17,7 @@ use std::process::ExitCode;
 
 use claude_connector::ask::{self, AskArgs, AskError};
 use claude_connector::{
-    ClaudeConnectorConfig, ConfigError, LeaseCallerConfig, MIN_SECRET_BYTES, check_ready,
+    ClaudeAuth, ClaudeConnectorConfig, ConfigError, LeaseCallerConfig, MIN_SECRET_BYTES, check_ready,
     load_config, write_config,
 };
 use model_connector::{CallerConfig, LeaseTurn, frame_bytes_for_payload};
@@ -159,7 +159,8 @@ const CALLER: [&str; 5] = [
     "--max-output-tokens",
 ];
 
-const INIT: [&str; 21] = [
+const INIT: [&str; 22] = [
+    "--auth",
     "--listen",
     "--replay-store",
     "--claude-binary",
@@ -238,6 +239,15 @@ impl Flags {
         self.text(name)?
             .parse()
             .map_err(|_| Failure::Malformed(name))
+    }
+
+    /// Which credential `--token-credential` names: `oauth-token` (the default) or `api-key`.
+    fn auth(&self) -> Result<ClaudeAuth, Failure> {
+        match self.single.get("--auth").map(String::as_str) {
+            None | Some("oauth-token") => Ok(ClaudeAuth::OAuthToken),
+            Some("api-key") => Ok(ClaudeAuth::ApiKey),
+            Some(_) => Err(Failure::Malformed("--auth")),
+        }
     }
 
     /// The kind of turn a leasing account serves: `self` or `persona`.
@@ -391,6 +401,7 @@ fn init(path: &str, args: &[&str]) -> Result<(), Failure> {
         lease_callers,
         lease_max_ms: flags.number_or("--lease-max-ms", 3_600_000)?,
         handle_secret_credential: flags.text("--handle-secret-credential")?,
+        auth: flags.auth()?,
     };
     // Validate before the secret file exists: a refused document leaves nothing.
     config.validate()?;

@@ -528,7 +528,7 @@ fn stdin_and_stdout_failures_have_their_own_wording() {
 #[test]
 fn a_forced_tools_request_reaches_the_planner_is_refused_and_no_child_starts() {
     use claude_connector::{
-        ChildEnv, ClaudeCodeBackend, ClaudeCodeConfig, ClaudeCodeLimits, ProcessPort, RunningChild,
+        ChildEnv, ClaudeAuth, ClaudeCodeBackend, ClaudeCodeConfig, ClaudeCodeLimits, ProcessPort, RunningChild,
         SessionStore, StderrSink, TokenSource,
     };
     use sha2::{Digest, Sha256};
@@ -582,6 +582,7 @@ fn a_forced_tools_request_reaches_the_planner_is_refused_and_no_child_starts() {
             prompt_dir: dir.join("prompt"),
             token_credential: "t".into(),
             handle_secret_credential: "h".into(),
+            auth: ClaudeAuth::OAuthToken,
             instance: "i".into(),
             limits: ClaudeCodeLimits {
                 deadline: Duration::from_secs(5),

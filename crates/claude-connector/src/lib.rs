@@ -19,7 +19,7 @@ mod stream;
 mod unit;
 
 pub use backend::{ClaudeCodeBackend, CredentialTokenSource, StderrSink, TokenSource};
-pub use config::{ClaudeCodeConfig, ClaudeCodeLimits};
+pub use config::{ClaudeAuth, ClaudeCodeConfig, ClaudeCodeLimits};
 pub use daemon::{
     ClaudeConnectorConfig, ConfigError, LeaseCallerConfig, check_ready, load_config, write_config,
 };

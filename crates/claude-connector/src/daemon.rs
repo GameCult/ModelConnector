@@ -25,7 +25,8 @@ use crate::unit::SystemdUnits;
 #[cfg(unix)]
 use crate::meter;
 use crate::{
-    ClaudeCodeBackend, ClaudeCodeConfig, ClaudeCodeLimits, CredentialTokenSource, StderrSink,
+    ClaudeAuth, ClaudeCodeBackend, ClaudeCodeConfig, ClaudeCodeLimits, CredentialTokenSource,
+    StderrSink,
 };
 
 const CONFIG_KEY: &str = "runtime";
@@ -106,6 +107,10 @@ pub struct ClaudeConnectorConfig {
     /// least 32 bytes), the key every handle is authenticated with.
     #[cultcache(key = 22)]
     pub handle_secret_credential: String,
+    /// Which credential `token_credential` holds: the subscription token, or an
+    /// Anthropic API key. A document without this field is the token.
+    #[cultcache(key = 23, default)]
+    pub auth: ClaudeAuth,
 }
 
 /// A refusal. It names the field or stage that failed and nothing the
@@ -280,6 +285,7 @@ impl ClaudeConnectorConfig {
             config_dir: self.config_dir.clone(),
             prompt_dir: self.prompt_dir.clone(),
             token_credential: self.token_credential.clone(),
+            auth: self.auth,
             handle_secret_credential: self.handle_secret_credential.clone(),
             instance: self.instance.clone(),
             limits: ClaudeCodeLimits {
@@ -565,10 +571,13 @@ fn serve_config_with(
         .map_err(|error| ConfigError::from(ServeError::Service(error)))?,
     ));
     // The meter is running before the first lease can ask, so that lease can
-    // wait for its first read.
+    // wait for its first read. An API key has no subscription plan to read:
+    // no meter runs, the cell stays empty, and no lease waits for it.
     let quota = backend.quota();
-    meter::start(quota.clone(), Box::new(backend.clone()))
-        .map_err(|_| ConfigError::Serving("meter"))?;
+    if config.auth.is_metered() {
+        meter::start(quota.clone(), Box::new(backend.clone()))
+            .map_err(|_| ConfigError::Serving("meter"))?;
+    }
     started(&quota);
     #[cfg(target_os = "linux")]
     if let Some(socket) = &config.lease_socket {
@@ -640,6 +649,7 @@ mod tests {
             instance: "persona-a".to_string(),
             token_credential: "claude-token".to_string(),
             handle_secret_credential: "claude-handle-secret".to_string(),
+            auth: ClaudeAuth::OAuthToken,
             deadline_ms: 600_000,
             max_line_bytes: 4 << 20,
             max_total_bytes: 64 << 20,
