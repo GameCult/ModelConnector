@@ -303,6 +303,8 @@ fn the_auth_choice_round_trips() {
     let path = scratch.path("connector.cc");
     let keyed = ClaudeConnectorConfig {
         auth: ClaudeAuth::ApiKey,
+        lease_socket: None,
+        lease_callers: vec![],
         ..valid()
     };
     write_config(&path, &keyed).unwrap();
