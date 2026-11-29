@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::time::Duration;
-nuse serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 
 /// The provider tag the kit puts on every receipt and on the reasoning state
 /// of this backend. It is distinct from any Messages-API backend's tag, so the
