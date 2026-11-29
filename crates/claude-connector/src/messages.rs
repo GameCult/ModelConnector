@@ -27,7 +27,11 @@
 //!
 //! Failures are typed as the Persona drain reads them: no answer could be had
 //! (connection, deadline, 5xx, 429, 402, 3xx) is an outage kind, and only a
-//! request or answer the provider refused is a strike.
+//! request or answer the provider refused is a strike. Two 400
+//! `invalid_request_error` answers are the exception: the provider reports a
+//! spent balance and the operator's Console spend limit as a 400 whose message
+//! begins with a fixed string (`SPEND_EXHAUSTED`), and only that string tells
+//! them from a bad request, so they are matched, as 402 is, to `Authentication`.
 //!
 //! The assistant turn is replayed from what the contract carries: thinking
 //! blocks as parsed, text by its text, tool calls by id, name and input. The
@@ -528,6 +532,21 @@ fn kind_of_status(status: u16) -> FailureKind {
     }
 }
 
+/// The fixed beginnings of the provider's 400 messages for a spent balance
+/// and a reached Console spend limit, lower-cased.
+const SPEND_EXHAUSTED: [&str; 2] = [
+    "your credit balance is too low",
+    "you have reached your specified api usage limits",
+];
+
+fn spend_exhausted(error: &Value) -> bool {
+    error["type"].as_str() == Some("invalid_request_error")
+        && error["message"].as_str().is_some_and(|text| {
+            let text = text.trim_start().to_lowercase();
+            SPEND_EXHAUSTED.iter().any(|prefix| text.starts_with(prefix))
+        })
+}
+
 /// A failure the provider answered: its own type and message, bounded.
 fn http_failure(status: u16, body: &[u8]) -> (Vec<TransportEvent>, TransportOutcome) {
     let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -541,7 +560,12 @@ fn http_failure(status: u16, body: &[u8]) -> (Vec<TransportEvent>, TransportOutc
         message.push_str(": ");
         message.push_str(text);
     }
-    failed(kind_of_status(status), bounded(message), None)
+    let kind = if status == 400 && spend_exhausted(error) {
+        FailureKind::Authentication
+    } else {
+        kind_of_status(status)
+    };
+    failed(kind, bounded(message), None)
 }
 
 /// A failure before an answer: the deadline, the size cap, the connection.

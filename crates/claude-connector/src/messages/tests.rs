@@ -684,7 +684,7 @@ fn t_c0_http_errors_typed() {
         (
             400,
             FailureKind::InvalidRequest,
-            r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens must be positive"}}"#,
         ),
         (
             402,
@@ -725,6 +725,66 @@ fn t_c0_http_errors_typed() {
     )]);
     let (_, outcome) = backend(url, Some(KEY)).run(&request());
     assert!(failure_of(&outcome).1.contains("credit balance is too low"));
+}
+
+#[test]
+fn a_spent_balance_or_a_reached_spend_limit_is_not_a_strike() {
+    let body = |kind: &str, message: &str| {
+        json!({"type": "error", "error": {"type": kind, "message": message}}).to_string()
+    };
+    for (kind, message, expected) in [
+        (
+            "invalid_request_error",
+            "Your credit balance is too low",
+            FailureKind::Authentication,
+        ),
+        (
+            "invalid_request_error",
+            "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing.",
+            FailureKind::Authentication,
+        ),
+        (
+            "invalid_request_error",
+            "You have reached your specified API usage limits",
+            FailureKind::Authentication,
+        ),
+        (
+            "invalid_request_error",
+            "You have reached your specified API usage limits. You will regain access on 2026-12-01 at 00:00 UTC.",
+            FailureKind::Authentication,
+        ),
+        (
+            "invalid_request_error",
+            "YOU HAVE REACHED YOUR SPECIFIED API USAGE LIMITS. Later.",
+            FailureKind::Authentication,
+        ),
+        (
+            "invalid_request_error",
+            "prompt is too long: 300000 tokens",
+            FailureKind::InvalidRequest,
+        ),
+        (
+            "invalid_request_error",
+            "Note: your credit balance is too low is not how this starts",
+            FailureKind::InvalidRequest,
+        ),
+        (
+            "api_error",
+            "Your credit balance is too low",
+            FailureKind::Unavailable,
+        ),
+    ] {
+        let status = if kind == "api_error" { 500 } else { 400 };
+        let (url, _) = mock(vec![(status, body(kind, message))]);
+        let (_, outcome) = backend(url, Some(KEY)).run(&request());
+        assert_eq!(failure_of(&outcome).0, expected, "{message}");
+    }
+    // The same words on another status keep that status's kind.
+    let (_, outcome) = http_failure(
+        404,
+        body("invalid_request_error", "Your credit balance is too low").as_bytes(),
+    );
+    assert_eq!(failure_of(&outcome).0, FailureKind::Provider);
 }
 
 #[test]
