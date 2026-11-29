@@ -53,8 +53,12 @@ Crate `crates/claude-connector` (library and the `claude-connector` binary that 
 - `ProcessPort` is the one OS seam (`StdProcessPort`, unix, kills the child's whole process
   group); `SessionStore` and `StderrSink` are the other ports. `ClaudeCodeConfig` is what the
   binary hands in; the credential is read from a systemd credential and reaches the child on a
-  pipe (`CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`), never in an environment. `QuotaCell` keeps the
-  plan windows the CLI's `rate_limit_event`s report, for the usage readout and the lease grant.
+  pipe, never in an environment: `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR` by default, or
+  `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR` when the config document says `auth` is an API key
+  (`config init --auth api-key`; one choice for the whole connector, held in the credential
+  `--token-credential` names). `QuotaCell` keeps the plan windows the CLI's `rate_limit_event`s
+  report, for the usage readout and the lease grant; on an API key there is no plan, no meter
+  runs and the cell stays empty.
 
 ## Asking for one no-tools completion
 

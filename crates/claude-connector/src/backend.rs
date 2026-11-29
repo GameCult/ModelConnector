@@ -261,7 +261,7 @@ impl ClaudeCodeBackend {
             deadline,
             &request.model,
             request.output_schema_json.as_deref(),
-            &self.quota,
+            self.config.auth.is_metered().then_some(&*self.quota),
         );
         child.kill();
         child.wait();
@@ -367,7 +367,7 @@ fn read_stream(
     deadline: Instant,
     model: &str,
     schema: Option<&str>,
-    quota: &QuotaCell,
+    quota: Option<&QuotaCell>,
 ) -> Result<Finished, Failure> {
     let mut state = StreamState::new(model, schema, quota);
     let finished = loop {

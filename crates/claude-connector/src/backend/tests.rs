@@ -11,7 +11,7 @@ use model_connector::{
 };
 
 use super::*;
-use crate::config::ClaudeCodeLimits;
+use crate::config::{ClaudeAuth, ClaudeCodeLimits};
 use crate::handle::{FsSessionStore, SessionStore};
 use crate::launch::ChildEnv;
 
@@ -19,6 +19,8 @@ const CANARY_TOKEN: &str = "canary-oauth-token-value";
 /// The variable the connector's own environment must never hand on.
 const TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 const TOKEN_FD_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR";
+const KEY_FD_ENV: &str = "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR";
+const CANARY_KEY: &str = "canary-api-key-value";
 const MODEL: &str = "claude-haiku-5-5";
 const INSTANCE: &str = "persona-a";
 const SESSION: &str = "11111111-2222-3333-4444-555555555555";
@@ -333,6 +335,7 @@ fn config(dir: &Path, instance: &str, limits: ClaudeCodeLimits) -> ClaudeCodeCon
         config_dir: PathBuf::from("/cfg"),
         prompt_dir: dir.join("prompts"),
         token_credential: "claude-token".to_string(),
+        auth: ClaudeAuth::OAuthToken,
         handle_secret_credential: "claude-handle-secret".to_string(),
         instance: instance.to_string(),
         limits,
@@ -672,6 +675,92 @@ fn child_env_is_cleared_and_names_the_token_descriptor_never_the_token() {
             .all(|(name, value)| name != TOKEN_ENV && value != CANARY_TOKEN)
     );
     assert!(!format!("{result:?}").contains(CANARY_TOKEN));
+}
+
+// ---- API key authentication ----
+
+/// A rig whose child authenticates with an API key.
+fn api_rig(scripts: Vec<Script>) -> Rig {
+    let mut rig = rig(scripts);
+    rig.backend.config.auth = ClaudeAuth::ApiKey;
+    rig.backend.tokens = Box::new(FixedToken(Some(CANARY_KEY)));
+    rig
+}
+
+#[test]
+fn api_key_mode_names_the_key_descriptor_and_never_the_key_or_the_oauth_variable() {
+    let rig = api_rig(vec![structured_script()]);
+    let result = rig.run(schema_request());
+    let seen = rig.seen();
+    let mut names: Vec<&str> = seen.env.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            KEY_FD_ENV,
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+            "CLAUDE_CONFIG_DIR",
+            "HOME",
+            "PATH"
+        ]
+    );
+    assert!(seen.env.contains(&(KEY_FD_ENV.to_string(), "3".to_string())));
+    // The key travels beside the environment, to the port, alone.
+    assert_eq!(seen.token, CANARY_KEY);
+    let everything = format!(
+        "{:?} {:?} {:?} {result:?}",
+        seen.env, seen.argv, rig.backend.config
+    );
+    assert!(!everything.contains(CANARY_KEY));
+    let sunk = String::from_utf8(rig.sink.0.lock().unwrap().clone()).unwrap();
+    assert!(!sunk.contains(CANARY_KEY));
+}
+
+#[test]
+fn api_key_mode_reads_no_plan_and_the_cell_stays_empty() {
+    let rig = api_rig(vec![structured_script()]);
+    rig.run(schema_request());
+    assert!(quota_of(&rig).windows.is_empty());
+}
+
+#[test]
+fn oauth_mode_still_feeds_the_cell_and_names_the_oauth_descriptor() {
+    let rig = rig(vec![structured_script()]);
+    rig.run(schema_request());
+    assert!(!quota_of(&rig).windows.is_empty());
+    let seen = rig.seen();
+    assert!(seen.env.iter().any(|(name, _)| name == TOKEN_FD_ENV));
+    assert!(seen.env.iter().all(|(name, _)| name != KEY_FD_ENV));
+}
+
+#[test]
+fn a_missing_api_key_fails_before_spawn() {
+    let mut rig = api_rig(vec![ok_script(SESSION, "x")]);
+    rig.backend.tokens = Box::new(FixedToken(None));
+    let (kind, _, usage) = failure_of(&rig.run(request(vec![user("hi")])));
+    assert_eq!(kind, FailureKind::Authentication);
+    assert_eq!(usage, Some(usage_zero()));
+    assert_eq!(rig.spawns(), 0);
+}
+
+#[test]
+fn a_missing_api_key_is_not_ready() {
+    let dir = sandbox();
+    let (work, cfg) = (dir.path().join("work"), dir.path().join("cfg"));
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+    let mut config = config(dir.path(), INSTANCE, limits());
+    config.work_dir = work;
+    config.config_dir = cfg;
+    config.auth = ClaudeAuth::ApiKey;
+    assert_eq!(
+        readiness(&config, &FixedToken(None), &FixedSecret(Some(SECRET))),
+        Err("token_credential")
+    );
+    assert_eq!(
+        readiness(&config, &FixedToken(Some(CANARY_KEY)), &FixedSecret(Some(SECRET))),
+        Ok(())
+    );
 }
 
 #[test]
@@ -2113,7 +2202,16 @@ fn quota_of(rig: &Rig) -> model_connector::PlanQuotaSnapshot {
 
 /// The windows with their observation stamps zeroed, for comparing readings.
 fn readings(rig: &Rig) -> Vec<model_connector::PlanQuota> {
-    let mut windows = quota_of(rig).windows;
+    readings_at(rig, None)
+}
+
+/// The held windows as of `now` (unix ms), or as of the wall clock when none.
+fn readings_at(rig: &Rig, now: Option<u64>) -> Vec<model_connector::PlanQuota> {
+    let cell = rig.backend.quota();
+    let mut windows = match now {
+        Some(now) => cell.snapshot_at(now).windows,
+        None => cell.snapshot().windows,
+    };
     for window in &mut windows {
         window.observed_at_unix_ms = 0;
     }
@@ -2470,6 +2568,31 @@ mod real {
     }
 
     #[test]
+    fn api_key_reaches_the_child_on_its_pipe_and_nowhere_else() {
+        let probe = TempDir::new();
+        let body = format!(
+            "fd=\"${KEY_FD_ENV}\"\neval \"cat <&$fd\" > '{d}/key'\nenv > '{d}/env'\nprintf '%s\n' \"$@\" > '{d}/argv'\nprintf '%s' \"${TOKEN_FD_ENV}\" > '{d}/oauth'\n{lines}",
+            d = probe.path().display(),
+            lines = printf_lines(&good_lines())
+        );
+        let mut fake = fake(&body, limits());
+        fake.backend.config.auth = ClaudeAuth::ApiKey;
+        fake.backend.tokens = Box::new(FixedToken(Some(CANARY_KEY)));
+        let result = fake.run(request(vec![user("hello")]));
+        assert!(matches!(
+            outcome(&result),
+            TransportOutcome::Completed { .. }
+        ));
+        let read = |name: &str| std::fs::read_to_string(probe.path().join(name)).unwrap();
+        assert_eq!(read("key"), CANARY_KEY, "the pipe holds the key");
+        assert_eq!(read("oauth"), "", "the OAuth variable is not set");
+        assert!(!read("env").contains(CANARY_KEY) && !read("argv").contains(CANARY_KEY));
+        assert!(read("env").contains(&format!("{KEY_FD_ENV}=3")));
+        let sunk = String::from_utf8(fake.sink.0.lock().unwrap().clone()).unwrap();
+        assert!(!sunk.contains(CANARY_KEY) && !format!("{result:?}").contains(CANARY_KEY));
+    }
+
+    #[test]
     fn a_token_too_large_for_a_pipe_is_refused_at_its_bound_not_hung() {
         let fake = fake("exit 0", limits());
         let config = config(fake.dir.path(), INSTANCE, limits());
@@ -2764,9 +2887,10 @@ fn the_meter_call_reads_the_week_from_a_real_captured_event() {
         .read_meter()
         .expect("the captured call completes");
     assert_eq!((usage.input_tokens, usage.output_tokens), (384, 4));
-    // 0.06 of the week used; it resets at 1794261600 (unix s).
+    // 0.06 of the week used; it resets at 1794261600 (unix s). Read as of an instant before
+    // that reset, so the captured event stays a live reading whatever the wall clock says.
     assert_eq!(
-        readings(&rig),
+        readings_at(&rig, Some(1_794_261_600_000 - 1)),
         vec![window("seven_day", 60, 1_794_261_600_000)]
     );
     let argv = rig.seen().argv;

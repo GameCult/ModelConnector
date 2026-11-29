@@ -121,7 +121,7 @@ pub(crate) struct StreamState<'a> {
     /// Whether that schema's top type admits an object (absent counts): the
     /// structured output must be an object, never a bare scalar or array.
     schema_top_is_object: bool,
-    quota: &'a QuotaCell,
+    quota: Option<&'a QuotaCell>,
     session_id: Option<String>,
     texts: Vec<String>,
     message_id: Option<String>,
@@ -130,7 +130,7 @@ pub(crate) struct StreamState<'a> {
 
 impl<'a> StreamState<'a> {
     /// `schema` is the request's output schema text, when it carried one.
-    pub(crate) fn new(model: &'a str, schema: Option<&str>, quota: &'a QuotaCell) -> Self {
+    pub(crate) fn new(model: &'a str, schema: Option<&str>, quota: Option<&'a QuotaCell>) -> Self {
         let top = schema
             .and_then(|text| serde_json::from_str::<Value>(text).ok())
             .and_then(|schema| schema.get("type").cloned());
@@ -176,7 +176,9 @@ impl<'a> StreamState<'a> {
                 if let Some(info) = &line.rate_limit_info {
                     self.plan_rejected |=
                         info.get("status").and_then(Value::as_str) == Some("rejected");
-                    self.quota.observe(plan_windows(info));
+                    if let Some(quota) = self.quota {
+                        quota.observe(plan_windows(info));
+                    }
                 }
                 Step::More
             }
