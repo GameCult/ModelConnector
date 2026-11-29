@@ -494,10 +494,14 @@ fn every_stop_reason_the_api_names_maps() {
         ("model_context_window_exceeded", StopReason::ContextWindow),
     ] {
         let reply = answer(json!([]), name, plain_usage());
-        let done = parse(reply.as_bytes()).unwrap_or_else(|_| panic!("{name} did not parse"));
+        let done =
+            parse(reply.as_bytes(), false).unwrap_or_else(|_| panic!("{name} did not parse"));
         assert_eq!(done.stop_reason, expected);
     }
-    let unknown = parse(answer(json!([]), "pause_turn", plain_usage()).as_bytes());
+    let unknown = parse(
+        answer(json!([]), "pause_turn", plain_usage()).as_bytes(),
+        false,
+    );
     let failure = unknown.err().unwrap();
     assert_eq!(failure.kind, FailureKind::Provider);
     assert_eq!(failure.usage.unwrap().output_tokens, 7);
@@ -540,17 +544,112 @@ fn t_c0_schema_by_forced_tool() {
 }
 
 #[test]
-fn a_required_tool_choice_is_a_system_sentence_never_a_forced_choice() {
+fn a_required_tool_choice_is_any_where_accepted_and_never_touches_system() {
+    for model in [
+        "claude-haiku-5-5",
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-opus-4-8",
+        "claude-haiku-4-5-20251001",
+        "claude-sonnet-4-5-20250929",
+    ] {
+        let mut asked = request();
+        asked.model = model.to_string();
+        asked.tools = vec![weather_tool()];
+        let auto = render(&asked).unwrap();
+        asked.tool_choice = ToolChoice::Required;
+        let body = render(&asked).unwrap();
+        assert_eq!(body["tool_choice"], json!({"type": "any"}), "{model}");
+        assert_eq!(body["system"], auto["system"], "{model}");
+        assert_eq!(body["system"].as_array().unwrap().len(), 1);
+        asked.parallel_tool_calls = false;
+        assert_eq!(
+            render(&asked).unwrap()["tool_choice"],
+            json!({"type": "any", "disable_parallel_tool_use": true}),
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn a_required_tool_choice_is_refused_on_a_model_that_rejects_it() {
+    for model in [
+        "claude-sonnet-5-5",
+        "claude-opus-5-5",
+        "claude-fable-5-2",
+        "claude-mythos-5-1",
+        "claude-unheard-of-9",
+    ] {
+        let mut asked = request();
+        asked.model = model.to_string();
+        asked.tools = vec![weather_tool()];
+        asked.tool_choice = ToolChoice::Required;
+        let refusal = render(&asked).unwrap_err();
+        assert!(
+            refusal.contains("required tool choice"),
+            "{model}: {refusal}"
+        );
+        // Auto is still served, with the same system block.
+        asked.tool_choice = ToolChoice::Auto;
+        assert_eq!(
+            render(&asked).unwrap()["system"].as_array().unwrap().len(),
+            1
+        );
+    }
+    // Over the wire: a typed refusal, no request sent.
+    let (url, seen) = mock(vec![(200, answer(json!([]), "end_turn", plain_usage()))]);
     let mut asked = request();
     asked.tools = vec![weather_tool()];
     asked.tool_choice = ToolChoice::Required;
-    let body = render(&asked).unwrap();
-    assert_eq!(
-        body["system"][1],
-        json!({"type": "text", "text": REQUIRED_TOOL_SENTENCE})
-    );
-    let text = body.to_string();
-    assert!(!text.contains(r#""type":"any""#) && !text.contains(r#""type":"tool""#));
+    let (events, outcome) = backend(url, Some(KEY)).run(&asked);
+    assert!(events.is_empty());
+    assert_eq!(failure_of(&outcome).0, FailureKind::InvalidRequest);
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_required_turn_without_a_tool_call_fails_and_is_never_completed() {
+    let mut asked = request();
+    asked.model = "claude-haiku-5-5".to_string();
+    asked.tools = vec![weather_tool()];
+    asked.tool_choice = ToolChoice::Required;
+    let (url, _) = mock(vec![(
+        200,
+        answer(
+            json!([{"type": "text", "text": "No tool needed."}]),
+            "end_turn",
+            plain_usage(),
+        ),
+    )]);
+    let (events, outcome) = backend(url, Some(KEY)).run(&asked);
+    assert!(events.is_empty());
+    let (kind, message, usage) = failure_of(&outcome);
+    assert_eq!(kind, FailureKind::Provider);
+    assert!(message.contains("required tool call did not come"));
+    assert_eq!(usage.as_ref().map(|u| u.output_tokens), Some(7));
+
+    // With the call present it completes; an Auto turn without one completes too.
+    let (url, _) = mock(vec![(
+        200,
+        answer(
+            json!([{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Oslo"}}]),
+            "tool_use",
+            plain_usage(),
+        ),
+    )]);
+    let (_, outcome) = backend(url, Some(KEY)).run(&asked);
+    assert_eq!(*completed(&outcome).0, StopReason::ToolUse);
+    let (url, _) = mock(vec![(
+        200,
+        answer(
+            json!([{"type": "text", "text": "hi"}]),
+            "end_turn",
+            plain_usage(),
+        ),
+    )]);
+    asked.tool_choice = ToolChoice::Auto;
+    let (_, outcome) = backend(url, Some(KEY)).run(&asked);
+    assert_eq!(*completed(&outcome).0, StopReason::EndTurn);
 }
 
 #[test]
@@ -586,7 +685,27 @@ fn t_c0_http_errors_typed() {
             FailureKind::InvalidRequest,
             r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#,
         ),
-        (500, FailureKind::Provider, "<html>bad gateway</html>"),
+        (
+            402,
+            FailureKind::Authentication,
+            r#"{"type":"error","error":{"type":"billing_error","message":"credit exhausted"}}"#,
+        ),
+        (
+            500,
+            FailureKind::Unavailable,
+            r#"{"type":"error","error":{"type":"api_error","message":"internal"}}"#,
+        ),
+        (502, FailureKind::Unavailable, "<html>bad gateway</html>"),
+        (
+            504,
+            FailureKind::Timeout,
+            r#"{"type":"error","error":{"type":"timeout_error","message":"slow"}}"#,
+        ),
+        (
+            404,
+            FailureKind::Provider,
+            r#"{"type":"error","error":{"type":"not_found_error","message":"no model"}}"#,
+        ),
     ] {
         let (url, _) = mock(vec![(status, body.to_string())]);
         let (events, outcome) = backend(url, Some(KEY)).run(&request());
@@ -613,7 +732,7 @@ fn a_dead_endpoint_and_a_slow_one_are_typed() {
     let url = format!("http://{}", dead.local_addr().unwrap());
     drop(dead);
     let (_, outcome) = backend(url, Some(KEY)).run(&request());
-    assert_eq!(failure_of(&outcome).0, FailureKind::Provider);
+    assert_eq!(failure_of(&outcome).0, FailureKind::Unavailable);
 
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", silent.local_addr().unwrap());
@@ -649,7 +768,148 @@ fn a_response_over_its_cap_is_a_provider_failure() {
         url,
     );
     let (_, outcome) = small.run(&request());
-    assert_eq!(failure_of(&outcome).0, FailureKind::Provider);
+    let (kind, message, _) = failure_of(&outcome);
+    assert_eq!(kind, FailureKind::Provider);
+    assert_eq!(
+        message,
+        "anthropic-messages: the response passed its size cap"
+    );
+}
+
+#[test]
+fn a_receipt_message_is_bounded_on_a_char_boundary() {
+    let at_cap = "a".repeat(MESSAGE_BYTES);
+    assert_eq!(bounded(at_cap.clone()), at_cap);
+    assert_eq!(bounded("a".repeat(MESSAGE_BYTES + 1)), at_cap);
+    assert_eq!(bounded("short".to_string()), "short");
+    // A three-byte char straddling the cap is dropped whole, one byte in or two.
+    for lead in [MESSAGE_BYTES - 1, MESSAGE_BYTES - 2] {
+        let text = format!("{}{}", "a".repeat(lead), "\u{20ac}\u{20ac}");
+        let cut = bounded(text);
+        assert_eq!(cut, "a".repeat(lead));
+    }
+    // A char that ends exactly on the cap is kept.
+    let text = format!("{}\u{20ac}tail", "a".repeat(MESSAGE_BYTES - 3));
+    assert_eq!(
+        bounded(text),
+        format!("{}\u{20ac}", "a".repeat(MESSAGE_BYTES - 3))
+    );
+    // A provider's long message reaches the receipt bounded.
+    let long =
+        json!({"type": "error", "error": {"type": "api_error", "message": "x".repeat(5000)}});
+    let (_, outcome) = http_failure(500, long.to_string().as_bytes());
+    assert_eq!(failure_of(&outcome).1.len(), MESSAGE_BYTES);
+}
+
+#[test]
+fn a_redirect_is_a_failure_and_the_key_goes_nowhere_else() {
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    let elsewhere = format!("http://{}/stolen", target.local_addr().unwrap());
+    target.set_nonblocking(true).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url2 = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(Mutex::new(0_u32));
+    let counted = hits.clone();
+    let location = elsewhere.clone();
+    thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            *counted.lock().unwrap() += 1;
+            let mut chunk = [0_u8; 8192];
+            let _ = stream.read(&mut chunk);
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    let (events, outcome) = backend(url2, Some(KEY)).run(&request());
+    assert!(events.is_empty());
+    let (kind, message, _) = failure_of(&outcome);
+    assert_eq!(kind, FailureKind::Unavailable);
+    assert!(message.starts_with("anthropic-messages: HTTP 302"));
+    assert_eq!(*hits.lock().unwrap(), 1);
+    assert!(
+        target.accept().is_err(),
+        "the redirect target was contacted"
+    );
+}
+
+#[test]
+fn thinking_tokens_are_reasoning_tokens() {
+    let reply = answer(
+        json!([{"type": "text", "text": "hi"}]),
+        "end_turn",
+        json!({
+            "input_tokens": 5,
+            "output_tokens": 90,
+            "output_tokens_details": {"thinking_tokens": 64}
+        }),
+    );
+    let (url, _) = mock(vec![(200, reply)]);
+    let (_, outcome) = backend(url, Some(KEY)).run(&request());
+    let (_, usage) = completed(&outcome);
+    assert_eq!(usage.output_tokens, 90);
+    assert_eq!(usage.reasoning_tokens, Some(64));
+}
+
+#[test]
+fn tool_results_come_first_in_their_user_message() {
+    let mut asked = request();
+    asked.input = vec![
+        InputItem::UserText {
+            text: "go".to_string(),
+        },
+        InputItem::ToolCall {
+            call_id: "toolu_01X".to_string(),
+            name: "get_weather".to_string(),
+            arguments: r#"{"city":"Oslo"}"#.to_string(),
+        },
+        InputItem::UserText {
+            text: "first, text".to_string(),
+        },
+        InputItem::ToolResult {
+            call_id: "toolu_01X".to_string(),
+            output: "cold".to_string(),
+        },
+        InputItem::UserText {
+            text: "then, more text".to_string(),
+        },
+    ];
+    asked.tools = vec![weather_tool()];
+    let body = render(&asked).unwrap();
+    let last = body["messages"][2]["content"].as_array().unwrap();
+    let types: Vec<&str> = last.iter().map(|b| b["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["tool_result", "text", "text"]);
+    assert_eq!(last[1]["text"], "first, text");
+    assert_eq!(last[2]["text"], "then, more text");
+    // An assistant message is never reordered.
+    let mut asked = request();
+    asked.input = vec![
+        InputItem::AssistantText {
+            text: "a".to_string(),
+        },
+        InputItem::ToolCall {
+            call_id: "toolu_01X".to_string(),
+            name: "get_weather".to_string(),
+            arguments: "{}".to_string(),
+        },
+        InputItem::AssistantText {
+            text: "b".to_string(),
+        },
+    ];
+    let body = render(&asked).unwrap();
+    let types: Vec<&str> = body["messages"][0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(types, ["text", "tool_use", "text"]);
 }
 
 #[test]

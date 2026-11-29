@@ -6,20 +6,34 @@
 //!
 //! API facts this module follows were read from the Claude API reference on
 //! 2026-11-29 (`anthropic-version: 2026-10-21`):
-//! - `claude-sonnet-5-5` and `claude-opus-5-5` reject forced `tool_choice`
-//!   (`any`, `tool`) with a 400, and reject `thinking.budget_tokens`. So
-//!   [`ToolChoice::Required`] is `auto` plus a system sentence, thinking is
-//!   `{"type":"adaptive"}` with `output_config.effort`, and a request's output
-//!   schema is `output_config.format` (`json_schema`) instead of a forced
-//!   tool.
+//! - `claude-sonnet-5-5`, `claude-opus-5-5` and any model
+//!   [`rejects_forced_tool_choice`] does not name answer a forced
+//!   `tool_choice` (`any`, `tool`) with a 400. [`ToolChoice::Required`] is
+//!   `tool_choice: any` on a model that accepts it and a typed refusal before
+//!   sending on one that does not; the request's `system` never depends on it.
+//!   Thinking is `{"type":"adaptive"}` with `output_config.effort`
+//!   (`thinking.budget_tokens` is rejected), and a request's output schema is
+//!   `output_config.format` (`json_schema`) instead of a forced tool.
 //! - A thinking block is replayed unchanged, in transcript order; the API
 //!   drops one its model cannot read. Its `signature` is the provider's.
-//! - Usage reports `input_tokens` apart from `cache_read_input_tokens` and
+//! - Usage reports thinking tokens in `output_tokens_details.thinking_tokens`
+//!   (a detail of `output_tokens`) and `input_tokens` apart from `cache_read_input_tokens` and
 //!   `cache_creation_input_tokens`.
 //!
 //! The key is read from the systemd credential at every call and reaches the
 //! HTTP client as the `x-api-key` header; it is in no environment, argument,
-//! log line or message. A failed call is never run again.
+//! log line or message. A failed call is never run again, and a redirect is
+//! never followed: it would carry the key to whatever host it names.
+//!
+//! Failures are typed as the Persona drain reads them: no answer could be had
+//! (connection, deadline, 5xx, 429, 402, 3xx) is an outage kind, and only a
+//! request or answer the provider refused is a strike.
+//!
+//! The assistant turn is replayed from what the contract carries: thinking
+//! blocks as parsed, text by its text, tool calls by id, name and input. The
+//! contract has no shape for a block of another type or for a tool call's other
+//! fields, and the API rejects an empty text block, so those are not replayed;
+//! with no server tools sent, no response carries one.
 
 use std::time::Duration;
 
@@ -39,8 +53,30 @@ const ENDPOINT: &str = "https://api.anthropic.com";
 const API_VERSION: &str = "2026-10-21";
 /// The longest provider message a receipt carries.
 const MESSAGE_BYTES: usize = 2048;
-/// What `Required` becomes where the API accepts no forced tool choice.
-const REQUIRED_TOOL_SENTENCE: &str = "Respond by calling one of the provided tools.";
+
+/// Whether the API answers `tool_choice: any` with a 400 for this model, by
+/// the table in the tool-use docs (read 2026-11-29). A model not named as
+/// accepting it is treated as rejecting it, so a new model is refused here
+/// until someone reads its row.
+fn rejects_forced_tool_choice(model: &str) -> bool {
+    let base = match model.rsplit_once('-') {
+        Some((base, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => model,
+    };
+    !matches!(
+        base,
+        "claude-opus-5"
+            | "claude-sonnet-5"
+            | "claude-haiku-5-5"
+            | "claude-haiku-4-5"
+            | "claude-opus-4-8"
+            | "claude-opus-4-7"
+            | "claude-opus-4-6"
+            | "claude-opus-4-5"
+            | "claude-sonnet-4-6"
+            | "claude-sonnet-4-5"
+    )
+}
 
 /// What the connector's binary hands the backend.
 #[derive(Debug, Clone)]
@@ -80,6 +116,7 @@ impl MessagesBackend {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(config.deadline))
             .http_status_as_error(false)
+            .max_redirects(0)
             .build()
             .into();
         Self {
@@ -134,7 +171,8 @@ impl MessagesBackend {
         if !(200..300).contains(&status) {
             return http_failure(status, &text);
         }
-        match parse(&text) {
+        let required = request.tool_choice == ToolChoice::Required && !request.tools.is_empty();
+        match parse(&text, required) {
             Ok(done) => {
                 let events = done
                     .payloads
@@ -189,11 +227,10 @@ fn render(request: &ProviderRequest) -> Result<Value, String> {
     body.insert("model".into(), json!(request.model));
     body.insert("max_tokens".into(), json!(request.max_output_tokens));
 
-    let mut system = vec![json!({"type": "text", "text": request.instructions})];
-    if request.tool_choice == ToolChoice::Required && !request.tools.is_empty() {
-        system.push(json!({"type": "text", "text": REQUIRED_TOOL_SENTENCE}));
-    }
-    body.insert("system".into(), Value::Array(system));
+    body.insert(
+        "system".into(),
+        json!([{"type": "text", "text": request.instructions}]),
+    );
 
     let mut messages = messages_of(&request.input)?;
     if let Some(retention) = request.cache_retention {
@@ -213,11 +250,25 @@ fn render(request: &ProviderRequest) -> Result<Value, String> {
             }));
         }
         body.insert("tools".into(), Value::Array(tools));
-        if !request.parallel_tool_calls {
-            body.insert(
-                "tool_choice".into(),
-                json!({"type": "auto", "disable_parallel_tool_use": true}),
-            );
+        let kind = if request.tool_choice == ToolChoice::Required {
+            if rejects_forced_tool_choice(&request.model) {
+                return Err(format!(
+                    "model {} does not accept a required tool choice",
+                    request.model
+                ));
+            }
+            Some("any")
+        } else if !request.parallel_tool_calls {
+            Some("auto")
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            let mut choice = json!({"type": kind});
+            if !request.parallel_tool_calls {
+                choice["disable_parallel_tool_use"] = json!(true);
+            }
+            body.insert("tool_choice".into(), choice);
         }
     }
 
@@ -372,7 +423,9 @@ struct Failure {
     usage: Option<Usage>,
 }
 
-fn parse(bytes: &[u8]) -> Result<Done, Failure> {
+/// `required`: the request forced a tool call, so an answer without one is a
+/// failure, never a completed turn.
+fn parse(bytes: &[u8], required: bool) -> Result<Done, Failure> {
     let provider_failure = |message: &str, usage: Option<Usage>| Failure {
         kind: FailureKind::Provider,
         message: format!("anthropic-messages: {message}"),
@@ -412,6 +465,13 @@ fn parse(bytes: &[u8]) -> Result<Done, Failure> {
             _ => {}
         }
     }
+    if required
+        && !payloads
+            .iter()
+            .any(|payload| matches!(payload, TransportEventPayload::ToolCall { .. }))
+    {
+        return Err(provider_failure("a required tool call did not come", usage));
+    }
     let stop_reason = match response["stop_reason"].as_str() {
         Some("end_turn") => StopReason::EndTurn,
         Some("tool_use") => StopReason::ToolUse,
@@ -442,18 +502,27 @@ fn usage_of(usage: &Value) -> Option<Usage> {
             cache_read_tokens: count("cache_read_input_tokens"),
             cache_write_tokens: count("cache_creation_input_tokens"),
             output_tokens: count("output_tokens"),
-            reasoning_tokens: None,
+            reasoning_tokens: usage["output_tokens_details"]["thinking_tokens"].as_u64(),
         }
     })
 }
 
 // ---- failures ----
 
+/// The Persona drain treats `RateLimited`, `Unavailable`, `Timeout` and
+/// `Authentication` as outages and every other kind as a strike against the
+/// line the turn was waking on. A fault of the key's account or of the path to
+/// the API is never the line's.
+///
+/// 402 is a credential-level fault, not a transient one: the key's account
+/// cannot pay and only the operator fixes it, as with 401 and 403, so it is
+/// `Authentication`; `Unavailable` would promise that it heals itself.
 fn kind_of_status(status: u16) -> FailureKind {
     match status {
-        401 | 403 => FailureKind::Authentication,
+        401 | 402 | 403 => FailureKind::Authentication,
+        408 | 504 => FailureKind::Timeout,
         429 => FailureKind::RateLimited,
-        503 | 529 => FailureKind::Unavailable,
+        300..=399 | 500..=599 => FailureKind::Unavailable,
         400 => FailureKind::InvalidRequest,
         _ => FailureKind::Provider,
     }
@@ -485,7 +554,10 @@ fn transport_failure(error: &ureq::Error) -> (Vec<TransportEvent>, TransportOutc
         ureq::Error::BodyExceedsLimit(_) => {
             (FailureKind::Provider, "the response passed its size cap")
         }
-        _ => (FailureKind::Provider, "the request could not be completed"),
+        ureq::Error::BadUri(_) | ureq::Error::Http(_) | ureq::Error::InvalidProxyUrl => {
+            (FailureKind::Provider, "the request could not be built")
+        }
+        _ => (FailureKind::Unavailable, "the API could not be reached"),
     };
     failed(kind, format!("anthropic-messages: {what}"), None)
 }
