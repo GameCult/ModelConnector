@@ -11,6 +11,7 @@ mod handle;
 mod launch;
 #[cfg(target_os = "linux")]
 mod lease;
+mod messages;
 mod meter;
 mod process;
 mod quota;
@@ -25,6 +26,7 @@ pub use daemon::{
 };
 #[cfg(unix)]
 pub use daemon::{check_prompt_dir, serve_config};
+pub use messages::{MessagesBackend, MessagesConfig};
 pub use handle::{FsSessionStore, MIN_SECRET_BYTES, SessionStore};
 pub use launch::ChildEnv;
 #[cfg(target_os = "linux")]

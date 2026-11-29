@@ -261,7 +261,7 @@ impl ClaudeCodeBackend {
             deadline,
             &request.model,
             request.output_schema_json.as_deref(),
-            self.config.auth.is_metered().then_some(&*self.quota),
+            Some(&*self.quota),
         );
         child.kill();
         child.wait();

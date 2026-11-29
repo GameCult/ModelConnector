@@ -1,6 +1,6 @@
 [package]
 name = "claude-connector"
-description = "Claude backend for the connector kit: drives the unmodified claude binary in print stream-json mode"
+description = "Claude backends for the connector kit: the claude CLI on a subscription token, the Messages API on an API key"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -23,6 +23,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
+ureq = { version = "~3.3", default-features = false, features = ["rustls"] }
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]

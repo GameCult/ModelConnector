@@ -278,7 +278,7 @@ pub fn ask(args: &AskArgs) -> Result<String, AskError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ClaudeAuth, ClaudeCodeConfig, ClaudeCodeLimits};
+    use crate::config::{ClaudeCodeConfig, ClaudeCodeLimits};
     use crate::handle::{SessionStore, plan};
     use model_connector::ToolDefinition;
 
@@ -315,7 +315,6 @@ mod tests {
             prompt_dir: "/p".into(),
             token_credential: "t".into(),
             handle_secret_credential: "h".into(),
-            auth: ClaudeAuth::OAuthToken,
             instance: "i".into(),
             limits: ClaudeCodeLimits {
                 deadline: Duration::from_secs(1),
