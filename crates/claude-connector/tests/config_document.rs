@@ -298,10 +298,9 @@ fn serve_refuses_a_document_that_is_not_there() {
 }
 
 #[test]
-fn the_auth_choice_round_trips_and_defaults_to_the_token() {
+fn the_auth_choice_round_trips() {
     let scratch = Scratch::new();
     let path = scratch.path("connector.cc");
-    assert_eq!(valid().auth, ClaudeAuth::OAuthToken);
     let keyed = ClaudeConnectorConfig {
         auth: ClaudeAuth::ApiKey,
         ..valid()
@@ -361,7 +360,7 @@ struct BeforeAuth {
 }
 
 #[test]
-fn a_document_without_the_auth_field_is_the_token() {
+fn a_document_from_before_the_auth_field_is_refused_until_it_is_authored_again() {
     let scratch = Scratch::new();
     let path = scratch.path("before.cc");
     let now = valid();
@@ -401,7 +400,7 @@ fn a_document_without_the_auth_field_is_the_token() {
             )
             .unwrap();
     }
-    assert_eq!(load_config(&path).unwrap(), now);
+    assert!(matches!(load_config(&path), Err(ConfigError::Store)));
 }
 
 #[test]

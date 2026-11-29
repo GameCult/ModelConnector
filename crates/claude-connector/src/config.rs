@@ -11,10 +11,9 @@ pub(crate) const PROVIDER: &str = "claude-code";
 /// connector; the credential itself is the systemd credential
 /// [`ClaudeCodeConfig::token_credential`] names, and it reaches the child on a
 /// pipe whichever this is.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClaudeAuth {
     /// The subscription's OAuth token. The plan's usage is metered.
-    #[default]
     OAuthToken,
     /// An Anthropic API key. Nothing is metered: a key has no subscription plan.
     ApiKey,

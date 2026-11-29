@@ -108,8 +108,9 @@ pub struct ClaudeConnectorConfig {
     #[cultcache(key = 22)]
     pub handle_secret_credential: String,
     /// Which credential `token_credential` holds: the subscription token, or an
-    /// Anthropic API key. A document without this field is the token.
-    #[cultcache(key = 23, default)]
+    /// Anthropic API key. A document written before this field existed is refused at
+    /// load (the canonical-form check): the installer authors the document again.
+    #[cultcache(key = 23)]
     pub auth: ClaudeAuth,
 }
 
