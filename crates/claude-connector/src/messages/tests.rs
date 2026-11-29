@@ -556,6 +556,7 @@ fn a_required_tool_choice_is_any_where_accepted_and_never_touches_system() {
         let mut asked = request();
         asked.model = model.to_string();
         asked.tools = vec![weather_tool()];
+        asked.parallel_tool_calls = true;
         let auto = render(&asked).unwrap();
         asked.tool_choice = ToolChoice::Required;
         let body = render(&asked).unwrap();
