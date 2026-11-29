@@ -26,7 +26,7 @@ use crate::unit::SystemdUnits;
 use crate::meter;
 use crate::{
     ClaudeAuth, ClaudeCodeBackend, ClaudeCodeConfig, ClaudeCodeLimits, CredentialTokenSource,
-    StderrSink,
+    MessagesBackend, MessagesConfig, StderrSink,
 };
 
 const CONFIG_KEY: &str = "runtime";
@@ -293,7 +293,6 @@ impl ClaudeConnectorConfig {
             config_dir: self.config_dir.clone(),
             prompt_dir: self.prompt_dir.clone(),
             token_credential: self.token_credential.clone(),
-            auth: self.auth,
             handle_secret_credential: self.handle_secret_credential.clone(),
             instance: self.instance.clone(),
             limits: ClaudeCodeLimits {
@@ -302,6 +301,14 @@ impl ClaudeConnectorConfig {
                 max_total_bytes: self.max_total_bytes,
                 stderr_tail_bytes: self.stderr_tail_bytes,
             },
+        }
+    }
+
+    fn messages_config(&self) -> MessagesConfig {
+        MessagesConfig {
+            key_credential: self.token_credential.clone(),
+            deadline: Duration::from_millis(self.deadline_ms),
+            max_response_bytes: self.max_total_bytes,
         }
     }
 
@@ -450,18 +457,27 @@ impl<W: std::io::Write + Send> StderrSink for LogSink<W> {
 /// key and the frame and connection bounds. Returns the admitted callers.
 fn readiness_of(config: &ClaudeConnectorConfig) -> Result<Vec<CallerAdmission>, ConfigError> {
     config.validate()?;
-    #[cfg(unix)]
-    check_prompt_dir(&config.prompt_dir)?;
     let admissions = load_admissions(&config.callers)?;
     config.serve_limits().validate(&admissions)?;
-    let backend = config.backend_config();
-    readiness(
-        &backend,
-        &CredentialTokenSource::from_environment(backend.token_credential.clone()),
-        &CredentialTokenSource::from_environment(backend.handle_secret_credential.clone())
-            .for_field("handle_secret_credential"),
-    )
-    .map_err(ConfigError::Unusable)?;
+    match config.auth {
+        // The CLI is never spawned on a key: its binary, directories and
+        // handle secret are not this backend's, only the key is.
+        ClaudeAuth::ApiKey => MessagesBackend::new(config.messages_config())
+            .ready()
+            .map_err(ConfigError::Unusable)?,
+        ClaudeAuth::OAuthToken => {
+            #[cfg(unix)]
+            check_prompt_dir(&config.prompt_dir)?;
+            let backend = config.backend_config();
+            readiness(
+                &backend,
+                &CredentialTokenSource::from_environment(backend.token_credential.clone()),
+                &CredentialTokenSource::from_environment(backend.handle_secret_credential.clone())
+                    .for_field("handle_secret_credential"),
+            )
+            .map_err(ConfigError::Unusable)?;
+        }
+    }
     if config.lease_socket.is_some() {
         lease_callers_of(config)?;
     }
@@ -564,10 +580,17 @@ fn serve_config_with(
     let config = load_config(path)?;
     let admissions = readiness_of(&config)?;
     let listen = config.validate()?;
-    let backend = Arc::new(ClaudeCodeBackend::new(
-        config.backend_config(),
-        Box::new(LogSink(std::sync::Mutex::new(std::io::stderr()))),
-    ));
+    // The CLI backend on a subscription token, the Messages backend on a key.
+    let claude = (config.auth == ClaudeAuth::OAuthToken).then(|| {
+        Arc::new(ClaudeCodeBackend::new(
+            config.backend_config(),
+            Box::new(LogSink(std::sync::Mutex::new(std::io::stderr()))),
+        ))
+    });
+    let backend: Arc<dyn ProviderBackend> = match &claude {
+        Some(claude) => claude.clone(),
+        None => Arc::new(MessagesBackend::new(config.messages_config())),
+    };
     let listener = TcpListener::bind(listen).map_err(|_| ConfigError::Listen)?;
     let service = Arc::new(Mutex::new(
         TransportService::open(
@@ -581,9 +604,11 @@ fn serve_config_with(
     // The meter is running before the first lease can ask, so that lease can
     // wait for its first read. An API key has no subscription plan to read:
     // no meter runs, the cell stays empty, and no lease waits for it.
-    let quota = backend.quota();
-    if config.auth.is_metered() {
-        meter::start(quota.clone(), Box::new(backend.clone()))
+    let quota = claude
+        .as_ref()
+        .map_or_else(|| Arc::new(crate::QuotaCell::new()), |claude| claude.quota());
+    if let Some(claude) = &claude {
+        meter::start(quota.clone(), Box::new(claude.clone()))
             .map_err(|_| ConfigError::Serving("meter"))?;
     }
     started(&quota);

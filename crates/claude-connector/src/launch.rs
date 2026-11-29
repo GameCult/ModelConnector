@@ -13,11 +13,13 @@ use model_connector::{ProviderRequest, ReasoningEffort};
 use crate::config::ClaudeCodeConfig;
 use crate::handle::Plan;
 
-/// The credential never enters the environment, whichever `ClaudeAuth` it is:
+/// The credential never enters the environment:
 /// the process port writes it into a pipe and hands the child the read end at
 /// [`TOKEN_FD`], the first descriptor after stdin, stdout and stderr, and the
 /// environment names that descriptor.
 pub(crate) const TOKEN_FD: i32 = 3;
+/// The variable that tells the CLI which descriptor holds the subscription token.
+const TOKEN_FD_VAR: &str = "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR";
 const CHILD_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// The environment of the child: exactly these names and nothing inherited.
@@ -48,7 +50,7 @@ pub(crate) fn child_env(config: &ClaudeCodeConfig, request: &ProviderRequest) ->
             "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
             request.max_output_tokens.to_string(),
         ),
-        (config.auth.fd_var(), TOKEN_FD.to_string()),
+        (TOKEN_FD_VAR, TOKEN_FD.to_string()),
     ])
 }
 

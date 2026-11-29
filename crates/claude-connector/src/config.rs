@@ -3,35 +3,23 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 /// The provider tag the kit puts on every receipt and on the reasoning state
-/// of this backend. It is distinct from any Messages-API backend's tag, so the
+/// of the CLI backend. It is distinct from the Messages backend's tag, so the
 /// kit treats each backend's state as foreign to the other.
 pub(crate) const PROVIDER: &str = "claude-code";
 
-/// Which credential the child authenticates with. One choice for the whole
-/// connector; the credential itself is the systemd credential
-/// [`ClaudeCodeConfig::token_credential`] names, and it reaches the child on a
-/// pipe whichever this is.
+/// Which credential the connector authenticates with. One choice for the whole
+/// connector, held in the systemd credential the config document's
+/// `token_credential` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClaudeAuth {
-    /// The subscription's OAuth token. The plan's usage is metered.
+    /// The subscription's OAuth token, given to the `claude` CLI child by
+    /// [`ClaudeCodeBackend`](crate::ClaudeCodeBackend). The plan's usage is
+    /// metered.
     OAuthToken,
-    /// An Anthropic API key. Nothing is metered: a key has no subscription plan.
+    /// An Anthropic API key, used by [`MessagesBackend`](crate::MessagesBackend)
+    /// over HTTP; the CLI is never spawned. Nothing is metered: a key has no
+    /// subscription plan.
     ApiKey,
-}
-
-impl ClaudeAuth {
-    /// The variable that tells the CLI which descriptor holds the credential.
-    pub(crate) fn fd_var(self) -> &'static str {
-        match self {
-            Self::OAuthToken => "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
-            Self::ApiKey => "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
-        }
-    }
-
-    /// Whether the credential has a subscription plan to meter.
-    pub(crate) fn is_metered(self) -> bool {
-        self == Self::OAuthToken
-    }
 }
 
 /// What the connector's binary hands the backend. Every path is absolute.
@@ -50,11 +38,9 @@ pub struct ClaudeCodeConfig {
     /// A directory the connector owns (mode 0700), where each call's system
     /// prompt is staged for the child.
     pub prompt_dir: PathBuf,
-    /// The name of the systemd credential that holds the child's credential, under
+    /// The name of the systemd credential that holds the child's subscription token, under
     /// `$CREDENTIALS_DIRECTORY`.
     pub token_credential: String,
-    /// Which credential that is: the subscription token or an API key.
-    pub auth: ClaudeAuth,
     /// The name of the systemd credential that holds the handle secret: the
     /// key every handle is authenticated with.
     pub handle_secret_credential: String,
