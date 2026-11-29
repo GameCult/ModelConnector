@@ -2202,7 +2202,16 @@ fn quota_of(rig: &Rig) -> model_connector::PlanQuotaSnapshot {
 
 /// The windows with their observation stamps zeroed, for comparing readings.
 fn readings(rig: &Rig) -> Vec<model_connector::PlanQuota> {
-    let mut windows = quota_of(rig).windows;
+    readings_at(rig, None)
+}
+
+/// The held windows as of `now` (unix ms), or as of the wall clock when none.
+fn readings_at(rig: &Rig, now: Option<u64>) -> Vec<model_connector::PlanQuota> {
+    let cell = rig.backend.quota();
+    let mut windows = match now {
+        Some(now) => cell.snapshot_at(now).windows,
+        None => cell.snapshot().windows,
+    };
     for window in &mut windows {
         window.observed_at_unix_ms = 0;
     }
@@ -2878,9 +2887,10 @@ fn the_meter_call_reads_the_week_from_a_real_captured_event() {
         .read_meter()
         .expect("the captured call completes");
     assert_eq!((usage.input_tokens, usage.output_tokens), (384, 4));
-    // 0.06 of the week used; it resets at 1794261600 (unix s).
+    // 0.06 of the week used; it resets at 1794261600 (unix s). Read as of an instant before
+    // that reset, so the captured event stays a live reading whatever the wall clock says.
     assert_eq!(
-        readings(&rig),
+        readings_at(&rig, Some(1_794_261_600_000 - 1)),
         vec![window("seven_day", 60, 1_794_261_600_000)]
     );
     let argv = rig.seen().argv;

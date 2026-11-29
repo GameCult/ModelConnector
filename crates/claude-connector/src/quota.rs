@@ -155,7 +155,7 @@ impl QuotaCell {
     /// The windows as of `now`. One whose reset time has passed is reported
     /// `expired` with no utilization: the reading described a window that no
     /// longer exists.
-    fn snapshot_at(&self, now: u64) -> PlanQuotaSnapshot {
+    pub(crate) fn snapshot_at(&self, now: u64) -> PlanQuotaSnapshot {
         let held = self.windows.lock().unwrap_or_else(|e| e.into_inner());
         PlanQuotaSnapshot {
             windows: held

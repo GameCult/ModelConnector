@@ -417,3 +417,83 @@ fn config_init_takes_the_auth_flag_and_refuses_an_unknown_one() {
     assert_eq!(auth_of(&["--auth", "api-key"]), Some(ClaudeAuth::ApiKey));
     assert_eq!(auth_of(&["--auth", "key"]), None);
 }
+
+/// The document an operator could author by hand around `write_config`'s refusal: a key and a lease.
+fn keyed_with_a_lease() -> ClaudeConnectorConfig {
+    ClaudeConnectorConfig {
+        auth: ClaudeAuth::ApiKey,
+        ..valid()
+    }
+}
+
+#[test]
+fn a_key_is_never_lent_so_no_lease_socket_or_row_may_accompany_it() {
+    assert_eq!(refused(&keyed_with_a_lease()), "auth");
+    let socket_only = ClaudeConnectorConfig {
+        lease_callers: vec![],
+        ..keyed_with_a_lease()
+    };
+    assert_eq!(refused(&socket_only), "auth");
+    let rows_only = ClaudeConnectorConfig {
+        lease_socket: None,
+        ..keyed_with_a_lease()
+    };
+    assert_eq!(refused(&rows_only), "auth");
+    let personas_only = ClaudeConnectorConfig {
+        lease_socket: None,
+        lease_callers: vec![],
+        ..keyed_with_a_lease()
+    };
+    assert!(personas_only.validate().is_ok());
+    let scratch = Scratch::new();
+    assert!(write_config(&scratch.path("keyed.cc"), &keyed_with_a_lease()).is_err());
+}
+
+#[test]
+fn config_init_refuses_a_key_with_a_lease_and_accepts_it_without() {
+    let lease = [
+        "--lease-socket",
+        "/run/claude-connector/lease.sock",
+        "--lease-user",
+        "mind-a-self",
+        "--turn",
+        "self",
+        "--lease-unit-instance",
+        "a",
+    ];
+    let scratch = Scratch::new();
+    let leased = init(&scratch, &init_flags(&scratch, &[&["--auth", "api-key"], &lease[..]].concat()));
+    assert!(!leased.status.success(), "{leased:?}");
+    assert!(!scratch.path("connector.cc").exists());
+    let scratch = Scratch::new();
+    let bare = init(&scratch, &init_flags(&scratch, &["--auth", "api-key"]));
+    assert!(bare.status.success(), "{bare:?}");
+}
+
+#[test]
+fn serve_and_check_refuse_a_key_document_that_carries_a_lease() {
+    let scratch = Scratch::new();
+    let path = scratch.path("handmade.cc");
+    {
+        // Written around write_config, which would refuse it.
+        let mut cache = CultCache::new();
+        cache.register_entry_type::<ClaudeConnectorConfig>().unwrap();
+        cache
+            .add_generic_backing_store(SingleFileMessagePackBackingStore::new(&path))
+            .unwrap();
+        cache
+            .put("runtime".to_string(), &keyed_with_a_lease())
+            .unwrap();
+    }
+    let p = path.to_str().unwrap();
+    for args in [["serve", "--config", p], ["config", "check", p, ""]] {
+        let args: Vec<&str> = args.into_iter().filter(|a| !a.is_empty()).collect();
+        let out = run(&args);
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("auth"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

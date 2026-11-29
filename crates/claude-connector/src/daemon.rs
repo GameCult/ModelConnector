@@ -248,6 +248,13 @@ impl ClaudeConnectorConfig {
     }
 
     fn validate_leases(&self) -> Result<(), ConfigError> {
+        // A key has no plan and is never lent: no lease socket, no lease row, whatever else the
+        // document says. Personas call with their own connection keys and need neither.
+        if self.auth == ClaudeAuth::ApiKey
+            && (self.lease_socket.is_some() || !self.lease_callers.is_empty())
+        {
+            return Err(ConfigError::Invalid("auth"));
+        }
         let Some(socket) = &self.lease_socket else {
             return if self.lease_callers.is_empty() {
                 Ok(())
