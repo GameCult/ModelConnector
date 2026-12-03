@@ -1,17 +1,17 @@
 use std::fs::File;
 use std::io;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use model_connector::{
-    FailureKind, InputItem, PlanQuotaSnapshot, ProviderBackend, ProviderCall, ProviderRequest,
-    TransportEvent, TransportEventPayload, TransportOutcome, TransportResult, Usage,
+    FailureKind, InputItem, PlanQuotaSnapshot, ProviderRequest, ToolChoice, TransportEvent,
+    TransportEventPayload, TransportOutcome, Usage,
 };
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::config::{ClaudeCodeConfig, PROVIDER};
+use crate::config::{ClaudeCodeConfig, ModelRow, OutputSchemaSupport};
+use crate::credential::{CredentialTokenSource, TokenSource, credential_ready};
 use crate::handle::{
     Binding, ClaudeCodeHandle, MIN_SECRET_BYTES, SessionStore, plan, prefix_digest, stdin_bytes,
 };
@@ -20,80 +20,8 @@ use crate::process::{ProcessPort, RunningChild, StdoutRead};
 use crate::quota::QuotaCell;
 use crate::stream::{Failure, Finished, Step, StreamState};
 
-/// The meter's call: the cheapest model, a trivial prompt, and an answer cap
-/// that only bounds a runaway.
-const METER_MODEL: &str = "claude-haiku-5-5";
 const METER_CALLER: &str = "meter";
 const METER_MAX_OUTPUT_TOKENS: u32 = 16;
-
-/// Where the child's credential comes from, read afresh at every use. The
-/// connector's own environment is never a source (ruling
-/// claude-connector-token-credential).
-pub trait TokenSource: Send + Sync {
-    /// The token, or `None` when there is none or it is empty.
-    fn read(&self) -> Option<Zeroizing<String>>;
-    /// What `config check` names when `read` has no token.
-    fn missing(&self) -> &'static str {
-        "token_credential"
-    }
-}
-
-/// A token in a file named by a systemd credential: the file
-/// `$CREDENTIALS_DIRECTORY/<name>`, read on every call so a rotated credential
-/// is picked up by the next spawn.
-pub struct CredentialTokenSource {
-    directory: Option<PathBuf>,
-    name: String,
-    /// The configuration field `missing` names when the credential is absent.
-    field: &'static str,
-}
-
-impl CredentialTokenSource {
-    /// The credential `name` under the directory systemd names in
-    /// `CREDENTIALS_DIRECTORY`; with no such variable the source has no token.
-    /// The variable names a directory, never a token.
-    pub fn from_environment(name: impl Into<String>) -> Self {
-        Self {
-            directory: std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from),
-            name: name.into(),
-            field: "token_credential",
-        }
-    }
-
-    /// The same source, naming `field` when its credential is absent.
-    pub fn for_field(mut self, field: &'static str) -> Self {
-        self.field = field;
-        self
-    }
-
-    pub fn in_directory(directory: impl Into<PathBuf>, name: impl Into<String>) -> Self {
-        Self {
-            directory: Some(directory.into()),
-            name: name.into(),
-            field: "token_credential",
-        }
-    }
-}
-
-impl TokenSource for CredentialTokenSource {
-    fn read(&self) -> Option<Zeroizing<String>> {
-        let directory = self.directory.as_ref()?;
-        let mut token = Zeroizing::new(std::fs::read_to_string(directory.join(&self.name)).ok()?);
-        let trimmed = token.trim_end_matches(['\r', '\n']).len();
-        token.truncate(trimmed);
-        (!token.is_empty()).then_some(token)
-    }
-
-    /// No directory at all is the unit's environment lacking its credentials,
-    /// which is not the same fault as a credential the directory lacks.
-    fn missing(&self) -> &'static str {
-        if self.directory.is_none() {
-            "credentials_directory"
-        } else {
-            self.field
-        }
-    }
-}
 
 /// Where the tail of a child's stderr goes. The backend never puts it in a
 /// result; the connector binary wires this to its log.
@@ -157,9 +85,29 @@ impl ClaudeCodeBackend {
         }
     }
 
+    /// Provider tag written on receipts and matched on reasoning state items.
+    pub fn provider_id(&self) -> &str {
+        &self.config.provider_id
+    }
+
+    /// Whether the backend can take work, naming the first config field that
+    /// cannot be used.
+    pub fn ready(&self) -> Result<(), &'static str> {
+        readiness(
+            &self.config,
+            self.tokens.as_ref(),
+            self.handle_secret.as_ref(),
+        )
+    }
+
     /// The plan windows every stream this backend reads feeds.
     pub fn quota(&self) -> Arc<QuotaCell> {
         self.quota.clone()
+    }
+
+    /// Latest plan quota snapshot paired with this backend's provider id.
+    pub fn plan_quota(&self) -> (&str, PlanQuotaSnapshot) {
+        (&self.config.provider_id, self.quota.snapshot())
     }
 
     /// The meter's call: the smallest real one, through the same child,
@@ -167,17 +115,20 @@ impl ClaudeCodeBackend {
     /// the caller wants; this returns what the call billed, or the failure's
     /// kind (never its message).
     pub(crate) fn read_meter(&self) -> Result<Usage, String> {
+        let Some(model) = self.config.meter_model.as_deref() else {
+            return Err("MissingMeterModel".to_string());
+        };
         let mut request = ProviderRequest::new(
             METER_CALLER,
             METER_CALLER,
-            METER_MODEL,
+            model,
             "Reply with the single word ok.",
             METER_MAX_OUTPUT_TOKENS,
         );
         request.input = vec![InputItem::UserText {
             text: "ok?".to_string(),
         }];
-        match self.run(&request, METER_CALLER, true).1 {
+        match self.run_inner(&request, METER_CALLER, None, true).1 {
             TransportOutcome::Completed { usage, .. } => Ok(usage),
             TransportOutcome::Failed { kind, .. } => Err(format!("{kind:?}")),
         }
@@ -189,12 +140,54 @@ impl ClaudeCodeBackend {
         binary_matches_pin(&self.config)
     }
 
-    /// `ephemeral` leaves no transcript behind: the meter keeps no handle and
-    /// resumes nothing, every other call is resumed by its session.
-    fn run(
+    pub(crate) fn run_model(
         &self,
         request: &ProviderRequest,
         caller: &str,
+        row: &ModelRow,
+    ) -> (Vec<TransportEvent>, TransportOutcome) {
+        let effort = match row.resolve_effort(request.reasoning_effort) {
+            Ok(effort) => effort,
+            Err(message) => {
+                return failed(
+                    FailureKind::InvalidRequest,
+                    format!("{}: {message}", self.config.provider_id),
+                    Some(zero_usage()),
+                );
+            }
+        };
+        if request.output_schema_json.is_some() && row.output_schema == OutputSchemaSupport::None {
+            return failed(
+                FailureKind::InvalidRequest,
+                format!(
+                    "{}: model {} does not accept an output schema",
+                    self.config.provider_id, row.id
+                ),
+                Some(zero_usage()),
+            );
+        }
+        if request.tool_choice == ToolChoice::Required
+            && !row.allows_forced_tool_choice(effort.is_some())
+        {
+            return failed(
+                FailureKind::InvalidRequest,
+                format!(
+                    "{}: model {} does not accept a required tool choice",
+                    self.config.provider_id, row.id
+                ),
+                Some(zero_usage()),
+            );
+        }
+        self.run_inner(request, caller, effort, false)
+    }
+
+    /// `ephemeral` leaves no transcript behind: the meter keeps no handle and
+    /// resumes nothing, every other call is resumed by its session.
+    fn run_inner(
+        &self,
+        request: &ProviderRequest,
+        caller: &str,
+        effort: Option<&str>,
         ephemeral: bool,
     ) -> (Vec<TransportEvent>, TransportOutcome) {
         let Some(secret) = usable_secret(self.handle_secret.as_ref()) else {
@@ -239,7 +232,14 @@ impl ClaudeCodeBackend {
                 "claude-code: the system prompt could not be staged",
             ));
         };
-        let argv = argv(&self.config, request, &plan, prompt.path(), ephemeral);
+        let argv = argv(
+            &self.config,
+            request,
+            &plan,
+            prompt.path(),
+            effort,
+            ephemeral,
+        );
         let env = child_env(&self.config, request);
         let deadline = Instant::now() + self.config.limits.deadline;
 
@@ -339,25 +339,6 @@ impl ClaudeCodeBackend {
     }
 }
 
-impl ProviderBackend for ClaudeCodeBackend {
-    fn ready(&self) -> Result<(), &'static str> {
-        readiness(
-            &self.config,
-            self.tokens.as_ref(),
-            self.handle_secret.as_ref(),
-        )
-    }
-
-    fn execute(&self, call: &ProviderCall) -> TransportResult {
-        let (events, outcome) = self.run(call.request(), call.caller_runtime_id(), false);
-        call.transported(events, outcome)
-    }
-
-    fn plan_quota(&self) -> Option<(&str, PlanQuotaSnapshot)> {
-        Some((PROVIDER, self.quota.snapshot()))
-    }
-}
-
 fn read_stream(
     child: &mut dyn RunningChild,
     deadline: Instant,
@@ -431,9 +412,7 @@ pub(crate) fn readiness(
     if usable_secret(handle_secret).is_none() {
         return Err(handle_secret.missing());
     }
-    if tokens.read().is_none() {
-        return Err(tokens.missing());
-    }
+    credential_ready(tokens)?;
     Ok(())
 }
 

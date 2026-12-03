@@ -6,6 +6,7 @@
 pub mod ask;
 mod backend;
 mod config;
+mod credential;
 mod daemon;
 mod handle;
 mod launch;
@@ -17,15 +18,17 @@ mod messages;
 mod meter;
 mod process;
 mod quota;
+mod router;
 mod stream;
 #[cfg(target_os = "linux")]
 mod unit;
 
-pub use backend::{ClaudeCodeBackend, CredentialTokenSource, StderrSink, TokenSource};
+pub use backend::{ClaudeCodeBackend, StderrSink};
 pub use config::{
     ClaudeCodeConfig, ClaudeCodeLimits, EffortMap, ForcedToolChoice, ModelRow, OutputSchemaSupport,
     ProviderEntry, ProviderWire,
 };
+pub use credential::{CredentialTokenSource, TokenSource};
 pub use daemon::{
     ClaudeConnectorConfig, ConfigError, LeaseHolderConfig, check_ready, load_config, write_config,
 };
@@ -44,5 +47,6 @@ pub use messages::{MessagesBackend, MessagesConfig};
 pub use process::StdProcessPort;
 pub use process::{ProcessPort, RunningChild, StdoutRead};
 pub use quota::QuotaCell;
+pub use router::RouterBackend;
 #[cfg(target_os = "linux")]
 pub use unit::SystemdUnits;

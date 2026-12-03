@@ -526,7 +526,8 @@ fn stdin_and_stdout_failures_have_their_own_wording() {
 #[test]
 fn t_c0_oauth_still_cli_a_tools_request_is_refused_and_no_child_starts() {
     use claude_connector::{
-        ChildEnv, ClaudeCodeBackend, ClaudeCodeConfig, ClaudeCodeLimits, ProcessPort, RunningChild,
+        ChildEnv, ClaudeCodeBackend, ClaudeCodeConfig, ClaudeCodeLimits, EffortMap,
+        ForcedToolChoice, ModelRow, OutputSchemaSupport, ProcessPort, RouterBackend, RunningChild,
         SessionStore, StderrSink, TokenSource,
     };
     use sha2::{Digest, Sha256};
@@ -573,6 +574,7 @@ fn t_c0_oauth_still_cli_a_tools_request_is_refused_and_no_child_starts() {
     let spawns = Arc::new(AtomicUsize::new(0));
     let backend = ClaudeCodeBackend::with_ports(
         ClaudeCodeConfig {
+            provider_id: "claude-code".into(),
             claude_binary: binary,
             claude_binary_sha256: Sha256::digest(b"pretend claude").into(),
             work_dir: dir.join("work"),
@@ -581,6 +583,7 @@ fn t_c0_oauth_still_cli_a_tools_request_is_refused_and_no_child_starts() {
             token_credential: "t".into(),
             handle_secret_credential: "h".into(),
             instance: "i".into(),
+            meter_model: Some(MODEL.into()),
             limits: ClaudeCodeLimits {
                 deadline: Duration::from_secs(5),
                 max_line_bytes: 1 << 16,
@@ -596,6 +599,21 @@ fn t_c0_oauth_still_cli_a_tools_request_is_refused_and_no_child_starts() {
             "handle-secret-0000000000000000000000000000000000000000",
         )),
     );
+    let router = RouterBackend::from_backends(
+        [],
+        Some(Arc::new(backend)),
+        vec![ModelRow {
+            id: MODEL.into(),
+            provider: "claude-code".into(),
+            upstream: MODEL.into(),
+            efforts: EffortMap::default(),
+            unset_effort: None,
+            forced_tool_choice: ForcedToolChoice::Never,
+            output_schema: OutputSchemaSupport::Native,
+            strict_tools: false,
+        }],
+    )
+    .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap();
     let admission =
@@ -615,7 +633,7 @@ fn t_c0_oauth_still_cli_a_tools_request_is_refused_and_no_child_starts() {
             vec![admission],
             &store,
             routes,
-            Arc::new(backend),
+            Arc::new(router),
         )
     });
 

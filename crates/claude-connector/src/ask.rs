@@ -308,6 +308,7 @@ mod tests {
     #[test]
     fn the_backend_planner_refuses_a_forced_tool_and_accepts_the_asked_request() {
         let config = ClaudeCodeConfig {
+            provider_id: "claude-code".into(),
             claude_binary: "/claude".into(),
             claude_binary_sha256: [0; 32],
             work_dir: "/w".into(),
@@ -316,6 +317,7 @@ mod tests {
             token_credential: "t".into(),
             handle_secret_credential: "h".into(),
             instance: "i".into(),
+            meter_model: None,
             limits: ClaudeCodeLimits {
                 deadline: Duration::from_secs(1),
                 max_line_bytes: 1024,

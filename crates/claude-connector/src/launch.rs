@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use model_connector::{ProviderRequest, ReasoningEffort};
+use model_connector::ProviderRequest;
 
 use crate::config::ClaudeCodeConfig;
 use crate::handle::Plan;
@@ -94,15 +94,6 @@ impl Drop for PromptFile {
     }
 }
 
-fn effort(effort: ReasoningEffort) -> &'static str {
-    match effort {
-        ReasoningEffort::Low => "low",
-        ReasoningEffort::Medium => "medium",
-        ReasoningEffort::High => "high",
-        ReasoningEffort::Max => "max",
-    }
-}
-
 /// The program and its arguments. The system prompt is replaced, by a file
 /// rather than an argument because one argument is capped near 128 KiB
 /// (E2BIG) and instructions are not, the child has
@@ -115,6 +106,7 @@ pub(crate) fn argv(
     request: &ProviderRequest,
     plan: &Plan,
     system_prompt_file: &Path,
+    effort: Option<&str>,
     ephemeral: bool,
 ) -> Vec<String> {
     let mut argv: Vec<String> = [
@@ -144,8 +136,8 @@ pub(crate) fn argv(
     if ephemeral {
         argv.push("--no-session-persistence".to_string());
     }
-    if let Some(level) = request.reasoning_effort {
-        argv.extend(["--effort".to_string(), effort(level).to_string()]);
+    if let Some(level) = effort {
+        argv.extend(["--effort".to_string(), level.to_string()]);
     }
     if let Some(schema) = &request.output_schema_json {
         argv.extend(["--json-schema".to_string(), schema.clone()]);

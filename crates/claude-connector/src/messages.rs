@@ -1,29 +1,30 @@
-//! The Messages API backend: one non-streaming `POST /v1/messages` per call,
-//! authenticated with an Anthropic API key. It is the backend of a connector
-//! whose document says `auth` is an API key; the `claude` CLI is never spawned
+//! The Messages API backend: one non-streaming `POST /v1/messages` per call
+//! against a configured `base_url` with an optional systemd API key credential
+//! (omitted only for keyless loopback HTTP). The `claude` CLI is never spawned
 //! for it. Tools, tool calls and results, thinking blocks, cache breakpoints
 //! and cache usage map natively; the contract's shapes are unchanged.
 //!
 //! API facts this module follows were read from the Claude API reference on
 //! 2026-11-29 (`anthropic-version: 2026-10-21`):
-//! - `claude-sonnet-5-5`, `claude-opus-5-5` and any model
-//!   [`rejects_forced_tool_choice`] does not name answer a forced
-//!   `tool_choice` (`any`, `tool`) with a 400. [`ToolChoice::Required`] is
-//!   `tool_choice: any` on a model that accepts it and a typed refusal before
-//!   sending on one that does not; the request's `system` never depends on it.
-//!   Thinking is `{"type":"adaptive"}` with `output_config.effort`
-//!   (`thinking.budget_tokens` is rejected), and a request's output schema is
-//!   `output_config.format` (`json_schema`) instead of a forced tool.
-//! - A thinking block is replayed unchanged, in transcript order; the API
-//!   drops one its model cannot read. Its `signature` is the provider's.
+//! - Per-model `ModelRow` policies govern forced `tool_choice`
+//!   (`Always`, `WithoutThinking`, `Never`), `OutputSchemaSupport`, and
+//!   `EffortMap` / `unset_effort`. [`ToolChoice::Required`] is `tool_choice: any`
+//!   when permitted and a typed refusal before sending otherwise; the request's
+//!   `system` never depends on it. Thinking is `{"type":"adaptive"}` with
+//!   `output_config.effort`, and a request's output schema is
+//!   `output_config.format` (`json_schema`) when `OutputSchemaSupport::Native`.
+//! - A thinking block is replayed unchanged when tagged with this entry's
+//!   `provider_id`, in transcript order; the API drops one its model cannot
+//!   read. Its `signature` is the provider's.
 //! - Usage reports thinking tokens in `output_tokens_details.thinking_tokens`
 //!   (a detail of `output_tokens`) and `input_tokens` apart from `cache_read_input_tokens` and
 //!   `cache_creation_input_tokens`.
 //!
-//! The key is read from the systemd credential at every call and reaches the
-//! HTTP client as the `x-api-key` header; it is in no environment, argument,
-//! log line or message. A failed call is never run again, and a redirect is
-//! never followed: it would carry the key to whatever host it names.
+//! When configured, the key is read from the systemd credential at every call
+//! and reaches the HTTP client as the `x-api-key` header; it is in no
+//! environment, argument, log line or message. A failed call is never run again,
+//! and a redirect is never followed: it would carry the key to whatever host it
+//! names.
 //!
 //! Failures are typed as the Persona drain reads them: no answer could be had
 //! (connection, deadline, 5xx, 429, 402, 3xx) is an outage kind, and only a
@@ -42,52 +43,28 @@
 use std::time::Duration;
 
 use model_connector::{
-    CacheRetention, FailureKind, InputItem, ProviderBackend, ProviderCall, ProviderRequest,
-    ReasoningEffort, StopReason, ToolChoice, TransportEvent, TransportEventPayload,
-    TransportOutcome, TransportResult, Usage,
+    CacheRetention, FailureKind, InputItem, ProviderRequest, StopReason, ToolChoice,
+    TransportEvent, TransportEventPayload, TransportOutcome, Usage,
 };
 use serde_json::{Map, Value, json};
 
-use crate::backend::TokenSource;
+use crate::config::{ModelRow, OutputSchemaSupport};
+use crate::credential::{CredentialTokenSource, TokenSource, credential_ready};
 
-/// The provider tag on every receipt and every reasoning block of this
-/// backend; distinct from the CLI backend's tag.
-pub(crate) const PROVIDER: &str = "anthropic-messages";
-pub(crate) const ENDPOINT: &str = "https://api.anthropic.com";
 const API_VERSION: &str = "2026-10-21";
 /// The longest provider message a receipt carries.
 const MESSAGE_BYTES: usize = 2048;
 
-/// Whether the API answers `tool_choice: any` with a 400 for this model, by
-/// the table in the tool-use docs (read 2026-11-29). A model not named as
-/// accepting it is treated as rejecting it, so a new model is refused here
-/// until someone reads its row.
-fn rejects_forced_tool_choice(model: &str) -> bool {
-    let base = match model.rsplit_once('-') {
-        Some((base, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => base,
-        _ => model,
-    };
-    !matches!(
-        base,
-        "claude-opus-5"
-            | "claude-sonnet-5"
-            | "claude-haiku-5-5"
-            | "claude-haiku-4-5"
-            | "claude-opus-4-8"
-            | "claude-opus-4-7"
-            | "claude-opus-4-6"
-            | "claude-opus-4-5"
-            | "claude-sonnet-4-6"
-            | "claude-sonnet-4-5"
-    )
-}
-
 /// What the connector's binary hands the backend.
 #[derive(Debug, Clone)]
 pub struct MessagesConfig {
+    /// Provider tag written on receipts and matched on reasoning state items.
+    pub provider_id: String,
+    /// Base URL for the Messages API (`https://...` or loopback `http://...`).
+    pub base_url: String,
     /// The name of the systemd credential that holds the API key, under
-    /// `$CREDENTIALS_DIRECTORY`.
-    pub key_credential: String,
+    /// `$CREDENTIALS_DIRECTORY`; `None` only for a loopback HTTP `base_url`.
+    pub key_credential: Option<String>,
     /// The whole call, connect to the last byte of the response.
     pub deadline: Duration,
     /// The largest response body read.
@@ -96,27 +73,24 @@ pub struct MessagesConfig {
 
 /// Answers each call with one HTTP request to the Messages API.
 pub struct MessagesBackend {
+    provider_id: String,
     agent: ureq::Agent,
-    endpoint: String,
-    keys: Box<dyn TokenSource>,
+    base_url: String,
+    keys: Option<Box<dyn TokenSource>>,
     max_response_bytes: u64,
 }
 
 impl MessagesBackend {
-    /// The backend over the real API, with the key read from the credential
-    /// `config.key_credential` names.
+    /// The backend over the configured base URL, with an optional key read from
+    /// the credential `config.key_credential` names.
     pub fn new(config: MessagesConfig) -> Self {
-        let keys = Box::new(crate::backend::CredentialTokenSource::from_environment(
-            config.key_credential.clone(),
-        ));
-        Self::with_parts(config, keys, ENDPOINT.to_string())
+        let keys = config.key_credential.as_ref().map(|name| {
+            Box::new(CredentialTokenSource::from_environment(name.clone())) as Box<dyn TokenSource>
+        });
+        Self::with_parts(config, keys)
     }
 
-    pub(crate) fn with_parts(
-        config: MessagesConfig,
-        keys: Box<dyn TokenSource>,
-        endpoint: String,
-    ) -> Self {
+    pub(crate) fn with_parts(config: MessagesConfig, keys: Option<Box<dyn TokenSource>>) -> Self {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(config.deadline))
             .http_status_as_error(false)
@@ -124,22 +98,44 @@ impl MessagesBackend {
             .build()
             .into();
         Self {
+            provider_id: config.provider_id,
             agent,
-            endpoint,
+            base_url: config.base_url,
             keys,
             max_response_bytes: config.max_response_bytes as u64,
         }
     }
 
-    fn run(&self, request: &ProviderRequest) -> (Vec<TransportEvent>, TransportOutcome) {
-        let Some(key) = self.keys.read() else {
-            return failed(
-                FailureKind::Authentication,
-                "anthropic-messages: the connector has no API key".to_string(),
-                Some(zero_usage()),
-            );
+    pub fn provider_id(&self) -> &str {
+        &self.provider_id
+    }
+
+    pub fn ready(&self) -> Result<(), &'static str> {
+        match &self.keys {
+            Some(source) => credential_ready(source.as_ref()),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn run_model(
+        &self,
+        request: &ProviderRequest,
+        row: &ModelRow,
+    ) -> (Vec<TransportEvent>, TransportOutcome) {
+        let key = match &self.keys {
+            Some(source) => match source.read() {
+                Some(key) => Some(key),
+                None => {
+                    return failed(
+                        FailureKind::Authentication,
+                        "anthropic-messages: the connector has no API key".to_string(),
+                        Some(zero_usage()),
+                    );
+                }
+            },
+            None => None,
         };
-        let body = match render(request).and_then(|body| {
+        let body = match render(request, &self.provider_id, row).and_then(|body| {
             serde_json::to_vec(&body).map_err(|_| "the request could not be encoded".to_string())
         }) {
             Ok(body) => body,
@@ -151,13 +147,15 @@ impl MessagesBackend {
                 );
             }
         };
-        let sent = self
+        let mut post = self
             .agent
-            .post(format!("{}/v1/messages", self.endpoint))
-            .header("x-api-key", key.as_str())
+            .post(format!("{}/v1/messages", self.base_url))
             .header("anthropic-version", API_VERSION)
-            .header("content-type", "application/json")
-            .send(&body[..]);
+            .header("content-type", "application/json");
+        if let Some(key) = &key {
+            post = post.header("x-api-key", key.as_str());
+        }
+        let sent = post.send(&body[..]);
         let mut response = match sent {
             Ok(response) => response,
             Err(error) => return transport_failure(&error),
@@ -201,24 +199,20 @@ impl MessagesBackend {
     }
 }
 
-impl ProviderBackend for MessagesBackend {
-    fn ready(&self) -> Result<(), &'static str> {
-        match self.keys.read() {
-            Some(_) => Ok(()),
-            None => Err(self.keys.missing()),
-        }
-    }
-
-    fn execute(&self, call: &ProviderCall) -> TransportResult {
-        let (events, outcome) = self.run(call.request());
-        call.transported(events, outcome)
-    }
-}
-
 // ---- request ----
 
 /// The request body, or what is wrong with the request.
-fn render(request: &ProviderRequest) -> Result<Value, String> {
+fn render(request: &ProviderRequest, provider_id: &str, row: &ModelRow) -> Result<Value, String> {
+    let effort = row.resolve_effort(request.reasoning_effort)?;
+    if request.tool_choice == ToolChoice::Required
+        && !row.allows_forced_tool_choice(effort.is_some())
+    {
+        return Err(format!(
+            "model {} does not accept a required tool choice",
+            row.id
+        ));
+    }
+
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
     body.insert("max_tokens".into(), json!(request.max_output_tokens));
@@ -236,7 +230,7 @@ fn render(request: &ProviderRequest) -> Result<Value, String> {
     }
     body.insert("system".into(), json!([system]));
 
-    let mut messages = messages_of(&request.input)?;
+    let mut messages = messages_of(&request.input, provider_id)?;
     if let Some(mark) = &mark {
         mark_last_message(&mut messages, mark.clone());
     }
@@ -258,12 +252,6 @@ fn render(request: &ProviderRequest) -> Result<Value, String> {
         }
         body.insert("tools".into(), Value::Array(tools));
         let kind = if request.tool_choice == ToolChoice::Required {
-            if rejects_forced_tool_choice(&request.model) {
-                return Err(format!(
-                    "model {} does not accept a required tool choice",
-                    request.model
-                ));
-            }
             Some("any")
         } else if !request.parallel_tool_calls {
             Some("auto")
@@ -280,11 +268,14 @@ fn render(request: &ProviderRequest) -> Result<Value, String> {
     }
 
     let mut output = Map::new();
-    if let Some(effort) = request.reasoning_effort {
+    if let Some(level) = effort {
         body.insert("thinking".into(), json!({"type": "adaptive"}));
-        output.insert("effort".into(), json!(effort_name(effort)));
+        output.insert("effort".into(), json!(level));
     }
     if let Some(schema) = &request.output_schema_json {
+        if row.output_schema == OutputSchemaSupport::None {
+            return Err(format!("model {} does not accept an output schema", row.id));
+        }
         let schema: Value = serde_json::from_str(schema)
             .map_err(|_| "the output schema is not JSON".to_string())?;
         output.insert(
@@ -298,15 +289,6 @@ fn render(request: &ProviderRequest) -> Result<Value, String> {
     Ok(Value::Object(body))
 }
 
-fn effort_name(effort: ReasoningEffort) -> &'static str {
-    match effort {
-        ReasoningEffort::Low => "low",
-        ReasoningEffort::Medium => "medium",
-        ReasoningEffort::High => "high",
-        ReasoningEffort::Max => "max",
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
     User,
@@ -317,11 +299,11 @@ enum Role {
 /// (reasoning, text, tool calls) are one assistant message in their order,
 /// consecutive user-side items (text, tool results) one user message with its
 /// tool results first, as the API requires.
-fn messages_of(input: &[InputItem]) -> Result<Vec<Value>, String> {
+fn messages_of(input: &[InputItem], provider_id: &str) -> Result<Vec<Value>, String> {
     let mut messages: Vec<Value> = Vec::new();
     let mut open: Option<(Role, Vec<Value>)> = None;
     for item in input {
-        let (role, block) = block_of(item)?;
+        let (role, block) = block_of(item, provider_id)?;
         match &mut open {
             Some((current, blocks)) if *current == role => blocks.push(block),
             _ => {
@@ -348,7 +330,7 @@ fn message_of((role, mut blocks): (Role, Vec<Value>)) -> Value {
     })
 }
 
-fn block_of(item: &InputItem) -> Result<(Role, Value), String> {
+fn block_of(item: &InputItem, provider_id: &str) -> Result<(Role, Value), String> {
     Ok(match item {
         InputItem::UserText { text } => (Role::User, json!({"type": "text", "text": text})),
         InputItem::AssistantText { text } => {
@@ -378,7 +360,7 @@ fn block_of(item: &InputItem) -> Result<(Role, Value), String> {
             let block: Value = serde_json::from_slice(state)
                 .ok()
                 .filter(|block: &Value| {
-                    provider == PROVIDER
+                    provider == provider_id
                         && matches!(
                             block["type"].as_str(),
                             Some("thinking" | "redacted_thinking")
@@ -549,7 +531,9 @@ fn spend_exhausted(error: &Value) -> bool {
     error["type"].as_str() == Some("invalid_request_error")
         && error["message"].as_str().is_some_and(|text| {
             let text = text.trim_start().to_lowercase();
-            SPEND_EXHAUSTED.iter().any(|prefix| text.starts_with(prefix))
+            SPEND_EXHAUSTED
+                .iter()
+                .any(|prefix| text.starts_with(prefix))
         })
 }
 

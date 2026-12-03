@@ -10,8 +10,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cultcache_rs::{CultCache, DatabaseEntry, SingleFileMessagePackBackingStore};
-#[cfg(unix)]
-use model_connector::ProviderBackend;
 use model_connector::{
     CallerAdmission, CallerConfig, LeaseScope, MAX_IDENTITY_BYTES, MIN_PAYLOAD_BYTES,
     ProviderRoutes, ServeError, ServeLimits, ServiceError, TransportService, load_admissions,
@@ -19,21 +17,23 @@ use model_connector::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use zeroize::Zeroizing;
 
+#[cfg(unix)]
+use crate::MessagesConfig;
 use crate::backend::readiness;
+use crate::credential::{CredentialTokenSource, TokenSource, credential_ready};
 #[cfg(target_os = "linux")]
 use crate::lease::{LeaseHolder, LeaseLimits, serve_leases, user_uid};
 #[cfg(unix)]
 use crate::meter;
+#[cfg(unix)]
+use crate::router::RouterBackend;
 #[cfg(target_os = "linux")]
 use crate::unit::SystemdUnits;
 use crate::{
-    ClaudeCodeBackend, ClaudeCodeConfig, ClaudeCodeLimits, CredentialTokenSource, ModelRow,
-    ProviderEntry, ProviderWire, StderrSink, TokenSource,
+    ClaudeCodeBackend, ClaudeCodeConfig, ClaudeCodeLimits, ModelRow, ProviderEntry, ProviderWire,
+    StderrSink,
 };
-#[cfg(unix)]
-use crate::{MessagesBackend, MessagesConfig};
 
 const CONFIG_KEY: &str = "runtime";
 
@@ -390,7 +390,10 @@ impl ClaudeConnectorConfig {
     }
 }
 
-fn backend_config_for(entry: &ProviderEntry) -> Option<ClaudeCodeConfig> {
+pub(crate) fn backend_config_for(
+    entry: &ProviderEntry,
+    models: &[ModelRow],
+) -> Option<ClaudeCodeConfig> {
     let ProviderWire::ClaudeCodeCli {
         binary,
         binary_sha256,
@@ -403,13 +406,20 @@ fn backend_config_for(entry: &ProviderEntry) -> Option<ClaudeCodeConfig> {
         max_line_bytes,
         max_total_bytes,
         stderr_tail_bytes,
-        ..
+        meter_model,
     } = &entry.wire
     else {
         return None;
     };
     let token_credential = entry.credential.as_ref()?.clone();
+    let meter_model = meter_model.clone().or_else(|| {
+        models
+            .iter()
+            .find(|model| model.provider == entry.id)
+            .map(|model| model.upstream.clone())
+    });
     Some(ClaudeCodeConfig {
+        provider_id: entry.id.clone(),
         claude_binary: binary.clone(),
         claude_binary_sha256: *binary_sha256,
         work_dir: work_dir.clone(),
@@ -418,6 +428,7 @@ fn backend_config_for(entry: &ProviderEntry) -> Option<ClaudeCodeConfig> {
         token_credential,
         handle_secret_credential: handle_secret_credential.clone(),
         instance: instance.clone(),
+        meter_model,
         limits: ClaudeCodeLimits {
             deadline: Duration::from_millis(*deadline_ms),
             max_line_bytes: *max_line_bytes,
@@ -428,18 +439,19 @@ fn backend_config_for(entry: &ProviderEntry) -> Option<ClaudeCodeConfig> {
 }
 
 #[cfg(unix)]
-fn messages_config_for(entry: &ProviderEntry) -> Option<MessagesConfig> {
+pub(crate) fn messages_config_for(entry: &ProviderEntry) -> Option<MessagesConfig> {
     let ProviderWire::AnthropicMessages {
+        base_url,
         deadline_ms,
         max_response_bytes,
-        ..
     } = &entry.wire
     else {
         return None;
     };
-    let key_credential = entry.credential.as_ref()?.clone();
     Some(MessagesConfig {
-        key_credential,
+        provider_id: entry.id.clone(),
+        base_url: base_url.clone(),
+        key_credential: entry.credential.clone(),
         deadline: Duration::from_millis(*deadline_ms),
         max_response_bytes: *max_response_bytes,
     })
@@ -640,36 +652,22 @@ impl<W: std::io::Write + Send> StderrSink for LogSink<W> {
     }
 }
 
-struct MissingCredentialsDirectory;
-
-impl TokenSource for MissingCredentialsDirectory {
-    fn read(&self) -> Option<Zeroizing<String>> {
-        None
-    }
-
-    fn missing(&self) -> &'static str {
-        "credentials_directory"
-    }
-}
-
 fn token_source_in(
     creds_dir: Option<&Path>,
     name: &str,
     field: &'static str,
 ) -> Box<dyn TokenSource> {
-    match creds_dir {
-        Some(dir) => Box::new(CredentialTokenSource::in_directory(dir, name).for_field(field)),
-        None => Box::new(MissingCredentialsDirectory),
-    }
+    Box::new(CredentialTokenSource::in_optional_directory(creds_dir, name).for_field(field))
 }
 
 fn entry_readiness(entry: &ProviderEntry, creds_dir: Option<&Path>) -> Result<(), ConfigError> {
     match &entry.wire {
         ProviderWire::ClaudeCodeCli { .. } => {
-            let backend = backend_config_for(entry).ok_or_else(|| ConfigError::UnusableEntry {
-                id: entry.id.clone(),
-                field: "credential",
-            })?;
+            let backend =
+                backend_config_for(entry, &[]).ok_or_else(|| ConfigError::UnusableEntry {
+                    id: entry.id.clone(),
+                    field: "credential",
+                })?;
             #[cfg(unix)]
             check_prompt_dir(&backend.prompt_dir).map_err(|_| ConfigError::UnusableEntry {
                 id: entry.id.clone(),
@@ -691,12 +689,10 @@ fn entry_readiness(entry: &ProviderEntry, creds_dir: Option<&Path>) -> Result<()
         ProviderWire::AnthropicMessages { .. } => {
             if let Some(credential) = &entry.credential {
                 let source = token_source_in(creds_dir, credential, "credential");
-                if source.read().is_none() {
-                    return Err(ConfigError::UnusableEntry {
-                        id: entry.id.clone(),
-                        field: source.missing(),
-                    });
-                }
+                credential_ready(source.as_ref()).map_err(|field| ConfigError::UnusableEntry {
+                    id: entry.id.clone(),
+                    field,
+                })?;
             }
             Ok(())
         }
@@ -837,36 +833,25 @@ fn serve_config_with(
     path: &Path,
     started: impl FnOnce(&Arc<crate::QuotaCell>),
 ) -> Result<(), ConfigError> {
+    serve_bound_with(path, |_| (), started)
+}
+
+#[cfg(unix)]
+fn serve_bound_with(
+    path: &Path,
+    bound: impl FnOnce(SocketAddr),
+    started: impl FnOnce(&Arc<crate::QuotaCell>),
+) -> Result<(), ConfigError> {
     let config = load_config(path)?;
     let admissions = readiness_of(&config)?;
     let listen = config.validate()?;
     let routes = routes_for(&config)?;
-    let [entry] = config.providers.as_slice() else {
-        return Err(ConfigError::Unusable("providers"));
-    };
-    let (claude, backend): (Option<Arc<ClaudeCodeBackend>>, Arc<dyn ProviderBackend>) =
-        match &entry.wire {
-            ProviderWire::ClaudeCodeCli { .. } if entry.id == crate::config::PROVIDER => {
-                let claude = Arc::new(ClaudeCodeBackend::new(
-                    backend_config_for(entry).ok_or(ConfigError::Unusable("providers"))?,
-                    Box::new(LogSink(std::sync::Mutex::new(std::io::stderr()))),
-                ));
-                let backend: Arc<dyn ProviderBackend> = claude.clone();
-                (Some(claude), backend)
-            }
-            ProviderWire::AnthropicMessages { base_url, .. }
-                if entry.id == crate::messages::PROVIDER
-                    && base_url == crate::messages::ENDPOINT
-                    && entry.credential.is_some() =>
-            {
-                let messages = Arc::new(MessagesBackend::new(
-                    messages_config_for(entry).ok_or(ConfigError::Unusable("providers"))?,
-                ));
-                (None, messages)
-            }
-            _ => return Err(ConfigError::Unusable("providers")),
-        };
+    let router = Arc::new(RouterBackend::from_config(
+        &config,
+        Box::new(LogSink(std::sync::Mutex::new(std::io::stderr()))),
+    )?);
     let listener = TcpListener::bind(listen).map_err(|_| ConfigError::Listen)?;
+    bound(listener.local_addr().map_err(|_| ConfigError::Listen)?);
     let service = Arc::new(Mutex::new(
         TransportService::open(
             &config.replay_store,
@@ -877,13 +862,13 @@ fn serve_config_with(
         .map_err(|error| ConfigError::from(ServeError::Service(error)))?,
     ));
     // The meter is running before the first lease can ask, so that lease can
-    // wait for its first read. An API key has no subscription plan to read:
-    // no meter runs, the cell stays empty, and no lease waits for it.
-    let quota = claude.as_ref().map_or_else(
+    // wait for its first read. When no ClaudeCodeCli entry is configured, no
+    // meter runs and the cell stays empty.
+    let quota = router.cli_backend().map_or_else(
         || Arc::new(crate::QuotaCell::new()),
-        |claude| claude.quota(),
+        ClaudeCodeBackend::quota,
     );
-    if let Some(claude) = &claude {
+    if let Some(claude) = router.cli_backend() {
         meter::start(quota.clone(), Box::new(claude.clone()))
             .map_err(|_| ConfigError::Serving("meter"))?;
     }
@@ -892,7 +877,7 @@ fn serve_config_with(
     if let Some(socket) = &config.lease_socket {
         start_leases(&config, socket, service.clone(), quota.clone())?;
     }
-    serve_service(listener, config.serve_limits(), service, backend)?;
+    serve_service(listener, config.serve_limits(), service, router)?;
     Ok(())
 }
 
@@ -981,7 +966,7 @@ mod tests {
             socket_timeout_ms: 10_000,
             max_expiry_skew_ms: 300_000,
             providers: vec![ProviderEntry {
-                id: crate::config::PROVIDER.to_string(),
+                id: "cli-main".to_string(),
                 credential: Some("claude-token".to_string()),
                 wire: ProviderWire::ClaudeCodeCli {
                     binary: at("claude"),
@@ -998,12 +983,12 @@ mod tests {
                     meter_model: None,
                 },
             }],
-            models: vec![test_model("claude-haiku-5-5", crate::config::PROVIDER)],
+            models: vec![test_model("cli-test-model", "cli-main")],
             callers: vec![CallerConfig {
                 caller_runtime_id: "persona-a-caller".to_string(),
                 connection_key_file: at("caller.key"),
                 connection_key_epoch: 1,
-                allowed_models: vec!["claude-haiku-5-5".to_string()],
+                allowed_models: vec!["cli-test-model".to_string()],
                 max_concurrent_requests: 4,
                 max_payload_bytes: 1 << 20,
                 max_output_tokens: 32_768,
@@ -1053,176 +1038,770 @@ mod tests {
     }
 
     #[cfg(unix)]
+    struct SeenHttp {
+        x_api_key: Option<String>,
+        body: serde_json::Value,
+    }
+
+    #[cfg(unix)]
+    fn spawn_http_mock(responses: Vec<serde_json::Value>) -> (String, Arc<Mutex<Vec<SeenHttp>>>) {
+        use std::io::{Read, Write};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        std::thread::spawn(move || {
+            for response_json in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let end = header_end.unwrap_or(buf.len());
+                let headers = String::from_utf8_lossy(&buf[..end]);
+                let x_api_key = headers.lines().skip(1).find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("x-api-key")
+                        .then(|| v.trim().to_string())
+                });
+                let body: serde_json::Value =
+                    serde_json::from_slice(&buf[end..end + content_len]).unwrap();
+                seen_clone
+                    .lock()
+                    .unwrap()
+                    .push(SeenHttp { x_api_key, body });
+                let payload = response_json.to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    #[cfg(unix)]
+    fn invoke(
+        client: &model_connector::ConnectorClient,
+        caller: &str,
+        request_id: &str,
+        model: &str,
+        input: Vec<model_connector::InputItem>,
+    ) -> model_connector::TransportEnvelope {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let mut req = model_connector::ProviderRequest::new(
+            request_id,
+            "conv-daemon-test",
+            model,
+            "Be brief.",
+            1024,
+        );
+        req.input = input;
+        let hash = model_connector::provider_request_sha256(&req).unwrap();
+        let inv =
+            model_connector::TransportInvocation::new(caller, now + 60_000, hash, req).unwrap();
+        let result = client.execute(&inv).unwrap();
+        result.validate_against(&inv).unwrap();
+        result
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn serve_config_single_entry_messages_guards_and_fails_closed() {
+    fn two_anthropic_messages_loopback_fakes_and_keyless_route_independently() {
+        const SECRET_A: &str = "sk-canary-entry-a-1111";
+        const SECRET_B: &str = "sk-canary-entry-b-2222";
+
         let _env_guard = CREDENTIALS_ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let dir = std::env::temp_dir().join(format!(
-            "claude-connector-serve-messages-{}",
+            "claude-connector-multi-messages-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let creds = dir.join("creds");
         std::fs::create_dir_all(&creds).unwrap();
+        std::fs::write(creds.join("cred-a"), SECRET_A).unwrap();
+        std::fs::write(creds.join("cred-b"), SECRET_B).unwrap();
         let key_file = dir.join("caller.key");
-        std::fs::write(&key_file, "k".repeat(48)).unwrap();
-        std::fs::write(creds.join("api-key"), "sk-ant-test-key").unwrap();
+        let caller_secret = "k".repeat(48);
+        std::fs::write(&key_file, &caller_secret).unwrap();
 
-        let make_config =
-            |providers: Vec<ProviderEntry>, model_provider: &str| ClaudeConnectorConfig {
-                listen: "127.0.0.1:0".to_string(),
-                replay_store: dir.join("replay.cc"),
-                max_frame_bytes: 2 << 20,
-                max_connections: 8,
-                socket_timeout_ms: 10_000,
-                max_expiry_skew_ms: 300_000,
-                providers,
-                models: vec![test_model("claude-haiku-5-5", model_provider)],
-                callers: vec![CallerConfig {
-                    caller_runtime_id: "persona-a-caller".to_string(),
-                    connection_key_file: key_file.clone(),
-                    connection_key_epoch: 1,
-                    allowed_models: vec!["claude-haiku-5-5".to_string()],
-                    max_concurrent_requests: 4,
-                    max_payload_bytes: 1 << 20,
-                    max_output_tokens: 32_768,
-                }],
-                lease_socket: None,
-                lease_holders: Vec::new(),
-                lease_max_ms: 3_600_000,
-            };
-        let messages_entry = |id: &str, base_url: &str, cred: Option<&str>| ProviderEntry {
+        let ok_reply = |id: &str, text: &str| {
+            serde_json::json!({
+                "id": id,
+                "content": [{"type": "text", "text": text}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 3, "output_tokens": 2}
+            })
+        };
+        let (url_a, seen_a) = spawn_http_mock(vec![ok_reply("m_a", "from a")]);
+        let (url_b, seen_b) = spawn_http_mock(vec![ok_reply("m_b", "from b")]);
+        let (url_local, seen_local) = spawn_http_mock(vec![ok_reply("m_l", "from local")]);
+
+        let model_row = |id: &str, provider: &str, upstream: &str| ModelRow {
             id: id.to_string(),
-            credential: cred.map(String::from),
-            wire: ProviderWire::AnthropicMessages {
-                base_url: base_url.to_string(),
-                deadline_ms: 60_000,
-                max_response_bytes: 16 << 20,
-            },
+            provider: provider.to_string(),
+            upstream: upstream.to_string(),
+            ..test_model(id, provider)
         };
 
-        assert!(
-            messages_config_for(&messages_entry(
-                crate::messages::PROVIDER,
-                "http://127.0.0.1:18080",
-                None
-            ))
-            .is_none()
-        );
-
+        let config = ClaudeConnectorConfig {
+            listen: "127.0.0.1:0".to_string(),
+            replay_store: dir.join("replay.cc"),
+            max_frame_bytes: 2 << 20,
+            max_connections: 8,
+            socket_timeout_ms: 10_000,
+            max_expiry_skew_ms: 300_000,
+            providers: vec![
+                ProviderEntry {
+                    id: "msg-a".to_string(),
+                    credential: Some("cred-a".to_string()),
+                    wire: ProviderWire::AnthropicMessages {
+                        base_url: url_a,
+                        deadline_ms: 60_000,
+                        max_response_bytes: 16 << 20,
+                    },
+                },
+                ProviderEntry {
+                    id: "msg-b".to_string(),
+                    credential: Some("cred-b".to_string()),
+                    wire: ProviderWire::AnthropicMessages {
+                        base_url: url_b,
+                        deadline_ms: 60_000,
+                        max_response_bytes: 16 << 20,
+                    },
+                },
+                ProviderEntry {
+                    id: "msg-local".to_string(),
+                    credential: None,
+                    wire: ProviderWire::AnthropicMessages {
+                        base_url: url_local,
+                        deadline_ms: 60_000,
+                        max_response_bytes: 16 << 20,
+                    },
+                },
+            ],
+            models: vec![
+                model_row("alias-a", "msg-a", "upstream-model-a"),
+                model_row("alias-b", "msg-b", "upstream-model-b"),
+                model_row("alias-local", "msg-local", "upstream-model-local"),
+            ],
+            callers: vec![CallerConfig {
+                caller_runtime_id: "caller-multi".to_string(),
+                connection_key_file: key_file,
+                connection_key_epoch: 1,
+                allowed_models: vec![
+                    "alias-a".to_string(),
+                    "alias-b".to_string(),
+                    "alias-local".to_string(),
+                ],
+                max_concurrent_requests: 4,
+                max_payload_bytes: 1 << 20,
+                max_output_tokens: 32_768,
+            }],
+            lease_socket: None,
+            lease_holders: Vec::new(),
+            lease_max_ms: 3_600_000,
+        };
         let cfg_path = dir.join("connector.cc");
+        write_config(&cfg_path, &config).unwrap();
         // SAFETY: guarded by CREDENTIALS_ENV_LOCK across all in-process tests touching CREDENTIALS_DIRECTORY.
         unsafe { std::env::set_var("CREDENTIALS_DIRECTORY", &creds) };
 
-        let assert_fails_closed = |config: &ClaudeConnectorConfig, label: &str| {
-            write_config(&cfg_path, config).unwrap();
-            let (done_tx, done_rx) = std::sync::mpsc::channel();
-            let (started_tx, started_rx) = std::sync::mpsc::channel();
-            let path = cfg_path.clone();
-            std::thread::spawn(move || {
-                let res = serve_config_with(&path, |_| {
-                    let _ = started_tx.send(());
-                });
-                let _ = done_tx.send(res);
-            });
-            let result = done_rx
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap_or_else(|_| {
-                    panic!(
-                        "serve_config_with did not fail closed for {label} (started={})",
-                        started_rx.try_recv().is_ok()
-                    )
-                });
-            assert!(
-                matches!(result, Err(ConfigError::Unusable("providers"))),
-                "expected Unusable(\"providers\") for {label}, got {result:?}"
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let cfg_thread = cfg_path.clone();
+        std::thread::spawn(move || {
+            let _ = serve_bound_with(
+                &cfg_thread,
+                |addr| {
+                    let _ = addr_tx.send(addr);
+                },
+                |_| (),
             );
+        });
+        let endpoint = addr_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let client = model_connector::ConnectorClient::new(
+            endpoint,
+            &caller_secret,
+            2 << 20,
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+
+        let user_msg = vec![model_connector::InputItem::UserText {
+            text: "hello".to_string(),
+        }];
+        let res_a = invoke(
+            &client,
+            "caller-multi",
+            "req-a",
+            "alias-a",
+            user_msg.clone(),
+        );
+        let res_b = invoke(
+            &client,
+            "caller-multi",
+            "req-b",
+            "alias-b",
+            user_msg.clone(),
+        );
+        let res_l = invoke(&client, "caller-multi", "req-l", "alias-local", user_msg);
+
+        for (res, expected_provider, expected_model) in [
+            (&res_a, "msg-a", "alias-a"),
+            (&res_b, "msg-b", "alias-b"),
+            (&res_l, "msg-local", "alias-local"),
+        ] {
+            let model_connector::TransportDisposition::Transported { receipt, .. } =
+                &res.disposition
+            else {
+                panic!("expected transported for {expected_provider}: {res:?}");
+            };
+            assert_eq!(receipt.provider, expected_provider);
+            assert_eq!(receipt.model, expected_model);
+            let dbg = format!("{res:?}");
+            assert!(!dbg.contains(SECRET_A));
+            assert!(!dbg.contains(SECRET_B));
+        }
+
+        let sa = seen_a.lock().unwrap();
+        assert_eq!(sa.len(), 1);
+        assert_eq!(sa[0].x_api_key.as_deref(), Some(SECRET_A));
+        assert_eq!(sa[0].body["model"], "upstream-model-a");
+
+        let sb = seen_b.lock().unwrap();
+        assert_eq!(sb.len(), 1);
+        assert_eq!(sb[0].x_api_key.as_deref(), Some(SECRET_B));
+        assert_eq!(sb[0].body["model"], "upstream-model-b");
+
+        let sl = seen_local.lock().unwrap();
+        assert_eq!(sl.len(), 1);
+        assert_eq!(sl[0].x_api_key, None);
+        assert_eq!(sl[0].body["model"], "upstream-model-local");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mixed_cli_and_messages_entries_route_isolate_state_and_scope_quota() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_guard = CREDENTIALS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let dir = std::env::temp_dir().join(format!(
+            "claude-connector-mixed-serve-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = |name: &str| dir.join(name);
+        for sub in ["work", "home/projects/test", "prompts", "credentials"] {
+            std::fs::create_dir_all(at(sub)).unwrap();
+        }
+        std::fs::set_permissions(at("prompts"), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let session_1 = "11111111-2222-3333-4444-555555555555";
+        let session_2 = "66666666-7777-8888-9999-000000000000";
+        let session_3 = "22222222-3333-4444-5555-666666666666";
+        std::fs::write(at(&format!("home/projects/test/{session_1}.jsonl")), "{}\n").unwrap();
+
+        let line_init = |session: &str| {
+            serde_json::json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": session,
+                "model": "cli-wire-model",
+                "tools": []
+            })
+            .to_string()
+        };
+        let line_text = |id: &str, text: &str| {
+            serde_json::json!({
+                "type": "assistant",
+                "message": {"id": id, "content": [{"type": "text", "text": text}]}
+            })
+            .to_string()
+        };
+        let line_result = || {
+            serde_json::json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "stop_reason": "end_turn",
+                "model_usage_since_last_result": {
+                    "cli-wire-model": {"inputTokens": 2, "outputTokens": 3, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}
+                }
+            })
+            .to_string()
+        };
+        let rejected_quota = serde_json::json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "unifiedWindows": {
+                    "five_hour": {"utilization": 1.0, "resetsAt": 4102444800u64, "status": "rejected"}
+                }
+            }
+        })
+        .to_string();
+
+        std::fs::write(
+            at("resp-0.jsonl"),
+            [
+                line_init(session_1),
+                line_text("m0", "cli one"),
+                line_result(),
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        std::fs::write(
+            at("resp-1.jsonl"),
+            [
+                line_init(session_2),
+                line_text("m1", "cli two"),
+                line_result(),
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        std::fs::write(
+            at("resp-2.jsonl"),
+            [
+                line_init(session_3),
+                rejected_quota,
+                line_text("m2", "cli three"),
+                line_result(),
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let script = format!(
+            "#!/bin/sh\ncat > /dev/null\nN=$(cat '{}' 2>/dev/null || echo 0)\necho $((N+1)) > '{}'\nprintf '%s\\n' \"$*\" >> '{}'\ncat \"{}/resp-$N.jsonl\"\n",
+            at("call.idx").display(),
+            at("call.idx").display(),
+            at("argv.log").display(),
+            dir.display(),
+        );
+        std::fs::write(at("claude"), &script).unwrap();
+        std::fs::set_permissions(at("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let caller_secret = "k".repeat(48);
+        std::fs::write(at("caller.key"), &caller_secret).unwrap();
+        std::fs::write(at("credentials/cli-token"), "sk-ant-oat01-fake-token").unwrap();
+        std::fs::write(at("credentials/cli-handle-secret"), "s".repeat(48)).unwrap();
+        std::fs::write(at("credentials/msg-key"), "sk-msg-canary-key").unwrap();
+
+        let msg_reply = |id: &str, text: &str| {
+            serde_json::json!({
+                "id": id,
+                "content": [
+                    {"type": "thinking", "thinking": "", "signature": "sig=="},
+                    {"type": "text", "text": text}
+                ],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 4, "output_tokens": 2}
+            })
+        };
+        let (msg_url, msg_seen) = spawn_http_mock(vec![
+            msg_reply("msg_1", "msg one"),
+            msg_reply("msg_2", "msg two"),
+            msg_reply("msg_3", "msg three"),
+        ]);
+
+        let config = ClaudeConnectorConfig {
+            listen: "127.0.0.1:0".to_string(),
+            replay_store: at("replay.cc"),
+            max_frame_bytes: 2 << 20,
+            max_connections: 8,
+            socket_timeout_ms: 10_000,
+            max_expiry_skew_ms: 300_000,
+            providers: vec![
+                ProviderEntry {
+                    id: "cli-custom".to_string(),
+                    credential: Some("cli-token".to_string()),
+                    wire: ProviderWire::ClaudeCodeCli {
+                        binary: at("claude"),
+                        binary_sha256: sha2::Sha256::digest(script.as_bytes()).into(),
+                        work_dir: at("work"),
+                        config_dir: at("home"),
+                        prompt_dir: at("prompts"),
+                        handle_secret_credential: "cli-handle-secret".to_string(),
+                        instance: "inst-custom".to_string(),
+                        deadline_ms: 600_000,
+                        max_line_bytes: 4 << 20,
+                        max_total_bytes: 64 << 20,
+                        stderr_tail_bytes: 8192,
+                        meter_model: None,
+                    },
+                },
+                ProviderEntry {
+                    id: "msg-custom".to_string(),
+                    credential: Some("msg-key".to_string()),
+                    wire: ProviderWire::AnthropicMessages {
+                        base_url: msg_url,
+                        deadline_ms: 60_000,
+                        max_response_bytes: 16 << 20,
+                    },
+                },
+            ],
+            models: vec![
+                ModelRow {
+                    id: "cli-alias".to_string(),
+                    provider: "cli-custom".to_string(),
+                    upstream: "cli-wire-model".to_string(),
+                    ..test_model("cli-alias", "cli-custom")
+                },
+                ModelRow {
+                    id: "msg-alias".to_string(),
+                    provider: "msg-custom".to_string(),
+                    upstream: "msg-wire-model".to_string(),
+                    ..test_model("msg-alias", "msg-custom")
+                },
+            ],
+            callers: vec![CallerConfig {
+                caller_runtime_id: "caller-mixed".to_string(),
+                connection_key_file: at("caller.key"),
+                connection_key_epoch: 1,
+                allowed_models: vec!["cli-alias".to_string(), "msg-alias".to_string()],
+                max_concurrent_requests: 4,
+                max_payload_bytes: 1 << 20,
+                max_output_tokens: 32_768,
+            }],
+            lease_socket: None,
+            lease_holders: Vec::new(),
+            lease_max_ms: 3_600_000,
+        };
+        let cfg_path = at("connector.cc");
+        write_config(&cfg_path, &config).unwrap();
+        // SAFETY: guarded by CREDENTIALS_ENV_LOCK across all in-process tests touching CREDENTIALS_DIRECTORY.
+        unsafe { std::env::set_var("CREDENTIALS_DIRECTORY", at("credentials")) };
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let cfg_thread = cfg_path.clone();
+        std::thread::spawn(move || {
+            let _ = serve_bound_with(
+                &cfg_thread,
+                |addr| {
+                    let _ = addr_tx.send(addr);
+                },
+                |_| (),
+            );
+        });
+        let endpoint = addr_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let client = model_connector::ConnectorClient::new(
+            endpoint,
+            &caller_secret,
+            2 << 20,
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+
+        let user = |text: &str| model_connector::InputItem::UserText {
+            text: text.to_string(),
         };
 
-        // Keyless loopback passes readiness_of_in and fails closed in serve_config_with.
-        let keyless_loopback = make_config(
-            vec![messages_entry(
-                crate::messages::PROVIDER,
-                "http://127.0.0.1:18080",
-                None,
-            )],
-            crate::messages::PROVIDER,
+        // 1. CLI call routes to `cli-custom` and returns handle tagged `cli-custom`.
+        let cli_1 = invoke(
+            &client,
+            "caller-mixed",
+            "r-cli-1",
+            "cli-alias",
+            vec![user("hi cli")],
         );
-        assert!(readiness_of_in(&keyless_loopback, None).is_ok());
-        assert_fails_closed(&keyless_loopback, "keyless loopback");
+        let model_connector::TransportDisposition::Transported {
+            receipt: r_cli_1, ..
+        } = &cli_1.disposition
+        else {
+            panic!("cli_1 failed: {cli_1:?}");
+        };
+        assert_eq!(r_cli_1.provider, "cli-custom");
+        assert_eq!(r_cli_1.model, "cli-alias");
+        let cli_1_items = cli_1.transcript_items();
+        let cli_state = cli_1_items
+            .iter()
+            .find(|i| matches!(i, model_connector::InputItem::ReasoningState { .. }))
+            .expect("cli handle")
+            .clone();
+        assert!(matches!(
+            &cli_state,
+            model_connector::InputItem::ReasoningState { provider, model, .. }
+                if provider == "cli-custom" && model == "cli-alias"
+        ));
 
-        // Custom base_url (loopback or HTTPS) with credential also fails closed in serve_config_with.
-        for custom_url in ["http://127.0.0.1:18080", "https://staging.example.test"] {
-            let custom = make_config(
-                vec![messages_entry(
-                    crate::messages::PROVIDER,
-                    custom_url,
-                    Some("api-key"),
-                )],
-                crate::messages::PROVIDER,
-            );
-            assert_fails_closed(&custom, custom_url);
-        }
-
-        // Non-matching id or multi-provider config fails closed in serve_config_with.
-        let wrong_id = make_config(
-            vec![messages_entry(
-                "custom-messages",
-                crate::messages::ENDPOINT,
-                Some("api-key"),
-            )],
-            "custom-messages",
+        // 2. Resuming CLI handle tagged `cli-custom` passes `--resume <session_1> --fork-session`.
+        let mut resume_input = vec![user("hi cli")];
+        resume_input.extend(cli_1_items);
+        resume_input.push(user("follow up"));
+        let cli_2 = invoke(
+            &client,
+            "caller-mixed",
+            "r-cli-2",
+            "cli-alias",
+            resume_input,
         );
-        assert_fails_closed(&wrong_id, "wrong_id");
+        assert!(matches!(
+            cli_2.disposition,
+            model_connector::TransportDisposition::Transported { .. }
+        ));
 
-        let multi = make_config(
-            vec![
-                messages_entry(
-                    crate::messages::PROVIDER,
-                    crate::messages::ENDPOINT,
-                    Some("api-key"),
-                ),
-                messages_entry("local-stub", "http://127.0.0.1:18080", None),
-            ],
-            crate::messages::PROVIDER,
+        // 3. Messages call routes to `msg-custom`, sends `msg-wire-model`, returns `msg-custom` state.
+        let msg_1 = invoke(
+            &client,
+            "caller-mixed",
+            "r-msg-1",
+            "msg-alias",
+            vec![user("hi msg")],
         );
-        assert_fails_closed(&multi, "multi-provider");
+        let model_connector::TransportDisposition::Transported {
+            receipt: r_msg_1, ..
+        } = &msg_1.disposition
+        else {
+            panic!("msg_1 failed: {msg_1:?}");
+        };
+        assert_eq!(r_msg_1.provider, "msg-custom");
+        assert_eq!(r_msg_1.model, "msg-alias");
+        let msg_state = msg_1
+            .transcript_items()
+            .into_iter()
+            .find(|i| matches!(i, model_connector::InputItem::ReasoningState { .. }))
+            .expect("msg thinking");
+        assert!(matches!(
+            &msg_state,
+            model_connector::InputItem::ReasoningState { provider, model, .. }
+                if provider == "msg-custom" && model == "msg-alias"
+        ));
 
-        // Default ENDPOINT + credential with matching id serves cleanly.
-        let valid_messages = make_config(
-            vec![messages_entry(
-                crate::messages::PROVIDER,
-                crate::messages::ENDPOINT,
-                Some("api-key"),
-            )],
-            crate::messages::PROVIDER,
+        // 4. ReasoningState isolation CLI -> Messages: prior-turn drops, in-flight refuses.
+        let msg_inflight = invoke(
+            &client,
+            "caller-mixed",
+            "r-msg-inf",
+            "msg-alias",
+            vec![user("hi"), cli_state.clone()],
         );
-        write_config(&cfg_path, &valid_messages).unwrap();
-        let started_flag = Arc::new(Mutex::new(false));
-        let started_clone = started_flag.clone();
-        let path_for_thread = cfg_path.clone();
-        let served = std::thread::spawn(move || {
-            serve_config_with(&path_for_thread, |_| {
-                *started_clone.lock().unwrap() = true;
-            })
-        });
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !*started_flag.lock().unwrap() {
-            if served.is_finished() {
-                panic!(
-                    "serve_config_with exited before starting for valid AnthropicMessages: {:?}",
-                    served.join()
-                );
+        assert!(matches!(
+            msg_inflight.disposition,
+            model_connector::TransportDisposition::Refused {
+                refusal: model_connector::Refusal::ForeignReasoningState,
+                ..
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "serve_config_with never started for valid AnthropicMessages"
-            );
-            std::thread::sleep(Duration::from_millis(10));
+        ));
+        let msg_2 = invoke(
+            &client,
+            "caller-mixed",
+            "r-msg-2",
+            "msg-alias",
+            vec![user("hi"), cli_state, user("next")],
+        );
+        let model_connector::TransportDisposition::Transported {
+            receipt: r_msg_2, ..
+        } = &msg_2.disposition
+        else {
+            panic!("msg_2 failed: {msg_2:?}");
+        };
+        assert_eq!(r_msg_2.foreign_reasoning_dropped, 1);
+
+        // 5. ReasoningState isolation Messages -> CLI: in-flight refuses, prior-turn drops & seeds fresh (and triggers rejected quota).
+        let cli_inflight = invoke(
+            &client,
+            "caller-mixed",
+            "r-cli-inf",
+            "cli-alias",
+            vec![user("hi"), msg_state.clone()],
+        );
+        assert!(matches!(
+            cli_inflight.disposition,
+            model_connector::TransportDisposition::Refused {
+                refusal: model_connector::Refusal::ForeignReasoningState,
+                ..
+            }
+        ));
+        let cli_3 = invoke(
+            &client,
+            "caller-mixed",
+            "r-cli-3",
+            "cli-alias",
+            vec![user("hi"), msg_state, user("next")],
+        );
+        let model_connector::TransportDisposition::Transported {
+            receipt: r_cli_3, ..
+        } = &cli_3.disposition
+        else {
+            panic!("cli_3 failed: {cli_3:?}");
+        };
+        assert_eq!(r_cli_3.foreign_reasoning_dropped, 1);
+
+        // 6. CLI `plan_quota()` tagged `cli-custom`: ProviderRejected refuses CLI only, Messages still executes.
+        let cli_rejected = invoke(
+            &client,
+            "caller-mixed",
+            "r-cli-4",
+            "cli-alias",
+            vec![user("after reject")],
+        );
+        assert!(matches!(
+            cli_rejected.disposition,
+            model_connector::TransportDisposition::Refused {
+                refusal: model_connector::Refusal::ProviderRejected,
+                ..
+            }
+        ));
+        let msg_3 = invoke(
+            &client,
+            "caller-mixed",
+            "r-msg-3",
+            "msg-alias",
+            vec![user("still works")],
+        );
+        assert!(matches!(
+            msg_3.disposition,
+            model_connector::TransportDisposition::Transported { .. }
+        ));
+
+        let argv_lines: Vec<String> = std::fs::read_to_string(at("argv.log"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(argv_lines.len(), 3);
+        assert!(argv_lines[0].contains("--model cli-wire-model"));
+        assert!(!argv_lines[0].contains("--resume"));
+        assert!(argv_lines[1].contains(&format!("--resume {session_1} --fork-session")));
+        assert!(!argv_lines[2].contains("--resume"));
+
+        let seen_http = msg_seen.lock().unwrap();
+        assert_eq!(seen_http.len(), 3);
+        assert_eq!(seen_http[0].body["model"], "msg-wire-model");
+        // Prior-turn CLI handle was dropped before Messages saw it.
+        assert_eq!(seen_http[1].body["messages"].as_array().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_config_with_readiness_names_failing_entry_id_without_leaking_secret() {
+        const SECRET_1: &str = "sk-canary-serve-ready-111";
+        const CRED_1: &str = "serve-cred-one";
+        const CRED_2: &str = "serve-cred-two";
+
+        let _env_guard = CREDENTIALS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let dir = std::env::temp_dir().join(format!(
+            "claude-connector-serve-readiness-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let creds = dir.join("creds");
+        std::fs::create_dir_all(&creds).unwrap();
+        std::fs::write(creds.join(CRED_1), SECRET_1).unwrap();
+        let key_file = dir.join("caller.key");
+        std::fs::write(&key_file, "k".repeat(48)).unwrap();
+
+        let config = ClaudeConnectorConfig {
+            listen: "127.0.0.1:0".to_string(),
+            replay_store: dir.join("replay.cc"),
+            max_frame_bytes: 2 << 20,
+            max_connections: 8,
+            socket_timeout_ms: 10_000,
+            max_expiry_skew_ms: 300_000,
+            providers: vec![
+                ProviderEntry {
+                    id: "entry-one".to_string(),
+                    credential: Some(CRED_1.to_string()),
+                    wire: ProviderWire::AnthropicMessages {
+                        base_url: "https://one.example.test".to_string(),
+                        deadline_ms: 60_000,
+                        max_response_bytes: 16 << 20,
+                    },
+                },
+                ProviderEntry {
+                    id: "entry-two".to_string(),
+                    credential: Some(CRED_2.to_string()),
+                    wire: ProviderWire::AnthropicMessages {
+                        base_url: "https://two.example.test".to_string(),
+                        deadline_ms: 60_000,
+                        max_response_bytes: 16 << 20,
+                    },
+                },
+            ],
+            models: vec![test_model("m1", "entry-one"), test_model("m2", "entry-two")],
+            callers: vec![CallerConfig {
+                caller_runtime_id: "caller-a".to_string(),
+                connection_key_file: key_file,
+                connection_key_epoch: 1,
+                allowed_models: vec!["m1".to_string(), "m2".to_string()],
+                max_concurrent_requests: 2,
+                max_payload_bytes: MIN_PAYLOAD_BYTES,
+                max_output_tokens: 4_096,
+            }],
+            lease_socket: None,
+            lease_holders: Vec::new(),
+            lease_max_ms: 3_600_000,
+        };
+        let cfg_path = dir.join("connector.cc");
+        write_config(&cfg_path, &config).unwrap();
+        // SAFETY: guarded by CREDENTIALS_ENV_LOCK across all in-process tests touching CREDENTIALS_DIRECTORY.
+        unsafe { std::env::set_var("CREDENTIALS_DIRECTORY", &creds) };
+
+        let err =
+            serve_config_with(&cfg_path, |_| panic!("serve should fail readiness")).unwrap_err();
+        let rendered = format!("{err} {err:?}");
+        assert!(
+            matches!(
+                err,
+                ConfigError::UnusableEntry { ref id, field: "credential" } if id == "entry-two"
+            ),
+            "{rendered}"
+        );
+        assert!(rendered.contains("entry-two"), "{rendered}");
+        for secret in [SECRET_1, CRED_1, CRED_2] {
+            assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
         }
-        assert!(!served.is_finished());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1336,7 +1915,7 @@ mod tests {
                     id: "anthropic-primary".to_string(),
                     credential: Some("anthropic-key".to_string()),
                     wire: ProviderWire::AnthropicMessages {
-                        base_url: "https://api.anthropic.com".to_string(),
+                        base_url: "https://primary.example.test".to_string(),
                         deadline_ms: 600_000,
                         max_response_bytes: 64 << 20,
                     },

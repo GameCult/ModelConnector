@@ -10,7 +10,7 @@ use model_connector::{InputItem, ProviderRequest};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
-use crate::config::{ClaudeCodeConfig, PROVIDER};
+use crate::config::ClaudeCodeConfig;
 
 /// The state this backend hands a caller inside `ReasoningState`. A new
 /// variant is a new version.
@@ -190,9 +190,9 @@ pub(crate) fn plan(
         return Err(PlanError::NoUserText);
     }
 
-    let last_own = input.iter().rposition(
-        |item| matches!(item, InputItem::ReasoningState { provider, .. } if provider == PROVIDER),
-    );
+    let last_own = input.iter().rposition(|item| {
+        matches!(item, InputItem::ReasoningState { provider, .. } if provider == &config.provider_id)
+    });
     if let Some(at) = last_own {
         let InputItem::ReasoningState { state, .. } = &input[at] else {
             unreachable!("rposition matched a reasoning state");

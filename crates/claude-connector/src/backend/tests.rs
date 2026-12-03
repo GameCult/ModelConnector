@@ -5,16 +5,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use model_connector::{
-    CallerAdmission, ProviderRoutes, ReasoningEffort, StopReason, ToolDefinition,
+    CallerAdmission, ProviderBackend, ProviderRoutes, ReasoningEffort, StopReason, ToolDefinition,
     TransportAdmission, TransportDisposition, TransportInvocation, TransportKey, TransportReceipt,
     TransportService, decrypt_result, encrypt_invocation,
 };
 
 use super::*;
-use crate::config::ClaudeCodeLimits;
+use crate::config::{ClaudeCodeLimits, EffortMap, ForcedToolChoice, ModelRow, OutputSchemaSupport};
 use crate::handle::{FsSessionStore, SessionStore};
 use crate::launch::ChildEnv;
+use crate::router::RouterBackend;
 
+const PROVIDER: &str = "claude-code";
 const CANARY_TOKEN: &str = "canary-oauth-token-value";
 /// The variable the connector's own environment must never hand on.
 const TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
@@ -325,8 +327,27 @@ fn sandbox() -> TempDir {
     dir
 }
 
+fn default_row(id: &str) -> ModelRow {
+    ModelRow {
+        id: id.to_string(),
+        provider: PROVIDER.to_string(),
+        upstream: id.to_string(),
+        efforts: EffortMap {
+            low: Some("low".to_string()),
+            medium: Some("medium".to_string()),
+            high: Some("high".to_string()),
+            max: Some("max".to_string()),
+        },
+        unset_effort: None,
+        forced_tool_choice: ForcedToolChoice::Never,
+        output_schema: OutputSchemaSupport::Native,
+        strict_tools: false,
+    }
+}
+
 fn config(dir: &Path, instance: &str, limits: ClaudeCodeLimits) -> ClaudeCodeConfig {
     ClaudeCodeConfig {
+        provider_id: PROVIDER.to_string(),
         claude_binary: dir.join("claude"),
         claude_binary_sha256: pin_of(PINNED),
         work_dir: PathBuf::from("/work"),
@@ -335,6 +356,7 @@ fn config(dir: &Path, instance: &str, limits: ClaudeCodeLimits) -> ClaudeCodeCon
         token_credential: "claude-token".to_string(),
         handle_secret_credential: "claude-handle-secret".to_string(),
         instance: instance.to_string(),
+        meter_model: Some(MODEL.to_string()),
         limits,
     }
 }
@@ -383,7 +405,8 @@ fn limits() -> ClaudeCodeLimits {
 
 struct Rig {
     dir: TempDir,
-    backend: ClaudeCodeBackend,
+    backend: Arc<ClaudeCodeBackend>,
+    router: RouterBackend,
     spawns: Arc<AtomicUsize>,
     seen: Arc<Mutex<Seen>>,
     sink: Sink,
@@ -410,17 +433,24 @@ fn rig_with_secret(
         stderr: stderr.to_vec(),
     };
     let dir = sandbox();
-    let backend = ClaudeCodeBackend::with_ports(
+    let backend = Arc::new(ClaudeCodeBackend::with_ports(
         config(dir.path(), instance, limits()),
         Box::new(port),
         Box::new(Sessions(sessions.iter().map(|s| s.to_string()).collect())),
         Box::new(sink.clone()),
         canary_token(),
         Box::new(FixedSecret(secret)),
-    );
+    ));
+    let router = RouterBackend::from_backends(
+        [],
+        Some(backend.clone()),
+        vec![default_row(MODEL), default_row(OTHER_MODEL)],
+    )
+    .unwrap();
     Rig {
         dir,
         backend,
+        router,
         spawns,
         seen,
         sink,
@@ -438,7 +468,7 @@ impl Rig {
     fn run_as(&self, caller: &str, request: ProviderRequest) -> TransportResult {
         let mut door = Door::new();
         let (claim, _) = door.begin_as(caller, request);
-        self.backend.execute(claim.call())
+        self.router.execute(claim.call())
     }
     fn seen(&self) -> Seen {
         self.seen.lock().unwrap().clone()
@@ -619,6 +649,141 @@ fn reasoning_effort_is_passed_as_its_level() {
         rig.run(asked);
         assert_eq!(arg_after(&rig.seen().argv, "--effort"), Some(level));
     }
+}
+
+#[test]
+fn cli_parameterized_id_efforts_output_schema_and_meter_model() {
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let dir = sandbox();
+    let mut cfg = config(dir.path(), INSTANCE, limits());
+    cfg.provider_id = "custom-cli-id".to_string();
+    cfg.meter_model = Some("custom-meter-wire".to_string());
+
+    let row = ModelRow {
+        id: MODEL.to_string(),
+        provider: "custom-cli-id".to_string(),
+        upstream: "wire-cli-model".to_string(),
+        efforts: EffortMap {
+            low: Some("lo-wire".to_string()),
+            medium: None,
+            high: Some("hi-wire".to_string()),
+            max: None,
+        },
+        unset_effort: Some("unset-wire".to_string()),
+        forced_tool_choice: ForcedToolChoice::Never,
+        output_schema: OutputSchemaSupport::None,
+        strict_tools: false,
+    };
+
+    let backend = ClaudeCodeBackend::with_ports(
+        cfg.clone(),
+        Box::new(ScriptedPort {
+            scripts: Mutex::new(
+                vec![
+                    Script::lines(vec![
+                        init_line("wire-cli-model", SESSION),
+                        text_line("m1", "hi"),
+                        result_line("end_turn", USAGE),
+                    ]),
+                    Script::lines(vec![
+                        init_line("wire-cli-model", FORK),
+                        text_line("m2", "hi2"),
+                        result_line("end_turn", USAGE),
+                    ]),
+                    Script::lines(vec![
+                        init_line("custom-meter-wire", SESSION),
+                        text_line("m3", "ok"),
+                        result_line("end_turn", USAGE),
+                    ]),
+                ]
+                .into(),
+            ),
+            spawns: spawns.clone(),
+            seen: seen.clone(),
+            stderr: Vec::new(),
+        }),
+        Box::new(Sessions(vec![SESSION.to_string()])),
+        Box::new(Sink::default()),
+        canary_token(),
+        Box::new(FixedSecret(Some(SECRET))),
+    );
+
+    assert_eq!(backend.plan_quota().0, "custom-cli-id");
+
+    // 1. Unmapped ReasoningEffort refuses before spawn.
+    let mut unmapped = request(vec![user("hello")]);
+    unmapped.reasoning_effort = Some(ReasoningEffort::Medium);
+    let (_, outcome_unmapped) = backend.run_model(&unmapped, CALLER_1, &row);
+    assert!(matches!(
+        outcome_unmapped,
+        TransportOutcome::Failed {
+            kind: FailureKind::InvalidRequest,
+            ..
+        }
+    ));
+    assert_eq!(spawns.load(Ordering::SeqCst), 0);
+
+    // 2. OutputSchemaSupport::None refuses output_schema_json before spawn.
+    let mut with_schema = request(vec![user("hello")]);
+    with_schema.output_schema_json = Some(SCHEMA.to_string());
+    let (_, outcome_schema) = backend.run_model(&with_schema, CALLER_1, &row);
+    assert!(matches!(
+        outcome_schema,
+        TransportOutcome::Failed {
+            kind: FailureKind::InvalidRequest,
+            ..
+        }
+    ));
+    assert_eq!(spawns.load(Ordering::SeqCst), 0);
+
+    // 3. Mapped effort passes custom wire string; unset_effort applies when request effort is None.
+    let mut wire_req = request(vec![user("hello")]);
+    wire_req.model = row.upstream.clone();
+    wire_req.reasoning_effort = Some(ReasoningEffort::Low);
+    let (_, outcome_low) = backend.run_model(&wire_req, CALLER_1, &row);
+    assert!(matches!(outcome_low, TransportOutcome::Completed { .. }));
+    assert_eq!(
+        arg_after(&seen.lock().unwrap().argv, "--effort"),
+        Some("lo-wire")
+    );
+
+    let mut unset_req = request(vec![user("hello")]);
+    unset_req.model = row.upstream.clone();
+    unset_req.reasoning_effort = None;
+    let (_, outcome_unset) = backend.run_model(&unset_req, CALLER_1, &row);
+    assert!(matches!(outcome_unset, TransportOutcome::Completed { .. }));
+    assert_eq!(
+        arg_after(&seen.lock().unwrap().argv, "--effort"),
+        Some("unset-wire")
+    );
+
+    // 4. read_meter uses config.meter_model.
+    let meter_ok = backend.read_meter();
+    assert!(meter_ok.is_ok(), "{meter_ok:?}");
+    assert_eq!(
+        arg_after(&seen.lock().unwrap().argv, "--model"),
+        Some("custom-meter-wire")
+    );
+    assert_eq!(spawns.load(Ordering::SeqCst), 3);
+
+    // 5. read_meter returns Err("MissingMeterModel") when meter_model is None, without spawning.
+    cfg.meter_model = None;
+    let no_meter = ClaudeCodeBackend::with_ports(
+        cfg,
+        Box::new(ScriptedPort {
+            scripts: Mutex::new(VecDeque::new()),
+            spawns: spawns.clone(),
+            seen: seen.clone(),
+            stderr: Vec::new(),
+        }),
+        Box::new(Sessions(vec![])),
+        Box::new(Sink::default()),
+        canary_token(),
+        Box::new(FixedSecret(Some(SECRET))),
+    );
+    assert_eq!(no_meter.read_meter().unwrap_err(), "MissingMeterModel");
+    assert_eq!(spawns.load(Ordering::SeqCst), 3);
 }
 
 #[test]
@@ -1015,7 +1180,7 @@ fn token_comes_from_the_credential_file_not_the_environment() {
     let mut config = config(dir.path(), INSTANCE, limits());
     config.work_dir = dir.path().join("work");
     config.config_dir = dir.path().join("cfg");
-    let backend = ClaudeCodeBackend::with_ports(
+    let backend = Arc::new(ClaudeCodeBackend::with_ports(
         config,
         Box::new(ScriptedPort {
             scripts: Mutex::new(vec![ok_script(SESSION, "x")].into()),
@@ -1030,13 +1195,15 @@ fn token_comes_from_the_credential_file_not_the_environment() {
             "claude-token",
         )),
         canary_secret(),
-    );
+    ));
+    let router =
+        RouterBackend::from_backends([], Some(backend.clone()), vec![default_row(MODEL)]).unwrap();
     let mut door = Door::new();
 
     // The variable is set and the file is absent: nothing to give the child.
     assert_eq!(backend.ready(), Err("token_credential"));
     let (claim, _) = door.begin(request(vec![user("hi")]));
-    let (kind, message, usage) = failure_of(&backend.execute(claim.call()));
+    let (kind, message, usage) = failure_of(&router.execute(claim.call()));
     assert_eq!(kind, FailureKind::Authentication);
     assert_eq!(usage, Some(usage_zero()));
     assert!(!message.contains("canary-environment-token"));
@@ -1052,7 +1219,7 @@ fn token_comes_from_the_credential_file_not_the_environment() {
     assert_eq!(backend.ready(), Ok(()));
     let mut door = Door::new();
     let (claim, _) = door.begin(request(vec![user("hi")]));
-    let result = backend.execute(claim.call());
+    let result = router.execute(claim.call());
     assert!(matches!(
         outcome(&result),
         TransportOutcome::Completed { .. }
@@ -1650,12 +1817,31 @@ fn one_spawn_per_execute() {
 
 #[test]
 fn a_missing_token_fails_before_spawn() {
-    let mut rig = rig(vec![ok_script(SESSION, "x")]);
-    rig.backend.tokens = Box::new(FixedToken(None));
-    let (kind, _, usage) = failure_of(&rig.run(request(vec![user("hi")])));
-    assert_eq!(kind, FailureKind::Authentication);
-    assert_eq!(usage, Some(usage_zero()));
-    assert_eq!(rig.spawns(), 0);
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let dir = sandbox();
+    let backend = ClaudeCodeBackend::with_ports(
+        config(dir.path(), INSTANCE, limits()),
+        Box::new(ScriptedPort {
+            scripts: Mutex::new(vec![ok_script(SESSION, "x")].into()),
+            spawns: spawns.clone(),
+            seen: Arc::new(Mutex::new(Seen::default())),
+            stderr: Vec::new(),
+        }),
+        Box::new(Sessions(vec![SESSION.to_string()])),
+        Box::new(Sink::default()),
+        Box::new(FixedToken(None)),
+        canary_secret(),
+    );
+    let (_, outcome) = backend.run_model(&request(vec![user("hi")]), CALLER_1, &default_row(MODEL));
+    assert!(matches!(
+        &outcome,
+        TransportOutcome::Failed {
+            kind: FailureKind::Authentication,
+            usage: Some(u),
+            ..
+        } if *u == usage_zero()
+    ));
+    assert_eq!(spawns.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -1674,17 +1860,18 @@ fn a_port_that_cannot_spawn_is_a_provider_failure() {
         }
     }
     let dir = sandbox();
-    let backend = ClaudeCodeBackend::with_ports(
+    let backend = Arc::new(ClaudeCodeBackend::with_ports(
         config(dir.path(), INSTANCE, limits()),
         Box::new(Refusing),
         Box::new(Sessions(vec![])),
         Box::new(Sink::default()),
         canary_token(),
         canary_secret(),
-    );
+    ));
+    let router = RouterBackend::from_backends([], Some(backend), vec![default_row(MODEL)]).unwrap();
     let mut door = Door::new();
     let (claim, _) = door.begin(request(vec![user("hi")]));
-    let result = backend.execute(claim.call());
+    let result = router.execute(claim.call());
     let (kind, message, usage) = failure_of(&result);
     assert_eq!(kind, FailureKind::Provider);
     assert_eq!(
@@ -1703,7 +1890,7 @@ fn backend_end_to_end_through_the_service() {
     let rig = rig(vec![ok_script(SESSION, "hello back")]);
     let mut door = Door::new();
     let (claim, invocation) = door.begin(request(vec![user("hello")]));
-    let result = rig.backend.execute(claim.call());
+    let result = rig.router.execute(claim.call());
     let sealed = door.service.complete(claim, result, FRAME).unwrap();
     let opened = decrypt_result(
         &sealed,
@@ -2113,10 +2300,7 @@ fn only_the_structured_output_tool_is_allowed_and_only_when_a_schema_was_sent() 
 }
 
 fn quota_of(rig: &Rig) -> model_connector::PlanQuotaSnapshot {
-    let (provider, snapshot) = rig
-        .backend
-        .plan_quota()
-        .expect("claude-code reports a plan");
+    let (provider, snapshot) = rig.backend.plan_quota();
     assert_eq!(provider, PROVIDER);
     snapshot
 }
@@ -2233,7 +2417,7 @@ mod real {
     struct Fake {
         _guard: std::sync::MutexGuard<'static, ()>,
         dir: TempDir,
-        backend: ClaudeCodeBackend,
+        router: RouterBackend,
         sink: Sink,
     }
 
@@ -2254,18 +2438,20 @@ mod real {
         config.work_dir = work;
         config.config_dir = cfg;
         let sink = Sink::default();
-        let backend = ClaudeCodeBackend::with_ports(
+        let backend = Arc::new(ClaudeCodeBackend::with_ports(
             config.clone(),
             Box::new(crate::process::StdProcessPort::new(config.limits)),
             Box::new(FsSessionStore::new(config.config_dir.clone())),
             Box::new(sink.clone()),
             canary_token(),
             canary_secret(),
-        );
+        ));
+        let router =
+            RouterBackend::from_backends([], Some(backend), vec![default_row(MODEL)]).unwrap();
         Fake {
             _guard: guard,
             dir,
-            backend,
+            router,
             sink,
         }
     }
@@ -2274,7 +2460,7 @@ mod real {
         fn run(&self, request: ProviderRequest) -> TransportResult {
             let mut door = Door::new();
             let (claim, _) = door.begin(request);
-            self.backend.execute(claim.call())
+            self.router.execute(claim.call())
         }
     }
 
@@ -2791,7 +2977,7 @@ fn the_meter_call_reads_the_week_from_a_real_captured_event() {
     );
     let argv = rig.seen().argv;
     let after = |flag: &str| argv[argv.iter().position(|a| a == flag).unwrap() + 1].clone();
-    assert_eq!(after("--model"), METER_MODEL);
+    assert_eq!(after("--model"), MODEL);
     assert_eq!(after("--tools"), "", "the call can use no tool");
     assert!(
         argv.iter().any(|a| a == "--no-session-persistence"),

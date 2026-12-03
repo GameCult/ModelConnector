@@ -4,11 +4,6 @@ use std::time::Duration;
 use model_connector::ReasoningEffort;
 use serde::{Deserialize, Serialize};
 
-/// The provider tag the kit puts on every receipt and on the reasoning state
-/// of the CLI backend. It is distinct from the Messages backend's tag, so the
-/// kit treats each backend's state as foreign to the other.
-pub(crate) const PROVIDER: &str = "claude-code";
-
 /// One configured provider entry in the connector's v3 config document.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderEntry {
@@ -66,6 +61,31 @@ pub struct ModelRow {
     pub strict_tools: bool,
 }
 
+impl ModelRow {
+    pub(crate) fn resolve_effort(
+        &self,
+        requested: Option<ReasoningEffort>,
+    ) -> Result<Option<&str>, String> {
+        match requested {
+            Some(effort) => self.efforts.get(effort).map(Some).ok_or_else(|| {
+                format!(
+                    "model {} does not support reasoning effort {effort:?}",
+                    self.id
+                )
+            }),
+            None => Ok(self.unset_effort.as_deref()),
+        }
+    }
+
+    pub(crate) fn allows_forced_tool_choice(&self, thinking_active: bool) -> bool {
+        match self.forced_tool_choice {
+            ForcedToolChoice::Always => true,
+            ForcedToolChoice::WithoutThinking => !thinking_active,
+            ForcedToolChoice::Never => false,
+        }
+    }
+}
+
 /// Maps each contract [`ReasoningEffort`] to the provider's wire value.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffortMap {
@@ -104,6 +124,8 @@ pub enum OutputSchemaSupport {
 /// What the connector's binary hands the backend. Every path is absolute.
 #[derive(Debug, Clone)]
 pub struct ClaudeCodeConfig {
+    /// Provider tag written on receipts and reasoning state items.
+    pub provider_id: String,
     /// The `claude` executable.
     pub claude_binary: PathBuf,
     /// The SHA-256 the executable must have for [`ready`](model_connector::ProviderBackend::ready).
@@ -125,6 +147,8 @@ pub struct ClaudeCodeConfig {
     pub handle_secret_credential: String,
     /// The connector instance id written into every handle.
     pub instance: String,
+    /// Upstream model name used for the subscription plan meter's minimal call.
+    pub meter_model: Option<String>,
     pub limits: ClaudeCodeLimits,
 }
 

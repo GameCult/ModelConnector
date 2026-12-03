@@ -3,13 +3,48 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use model_connector::ToolDefinition;
+use model_connector::{ProviderBackend, ReasoningEffort, ToolDefinition};
 use zeroize::Zeroizing;
 
 use super::*;
+use crate::config::{EffortMap, ForcedToolChoice};
+use crate::router::RouterBackend;
 
+const PROVIDER: &str = "anthropic-messages";
 const KEY: &str = "sk-ant-test-key-canary-0001";
 const MODEL: &str = "claude-sonnet-5-5";
+
+fn default_row(model: &str) -> ModelRow {
+    ModelRow {
+        id: model.to_string(),
+        provider: PROVIDER.to_string(),
+        upstream: model.to_string(),
+        efforts: EffortMap {
+            low: Some("low".to_string()),
+            medium: Some("medium".to_string()),
+            high: Some("high".to_string()),
+            max: Some("max".to_string()),
+        },
+        unset_effort: None,
+        forced_tool_choice: ForcedToolChoice::Always,
+        output_schema: OutputSchemaSupport::Native,
+        strict_tools: false,
+    }
+}
+
+fn render(request: &ProviderRequest) -> Result<Value, String> {
+    super::render(request, PROVIDER, &default_row(&request.model))
+}
+
+trait RunDefault {
+    fn run(&self, request: &ProviderRequest) -> (Vec<TransportEvent>, TransportOutcome);
+}
+
+impl RunDefault for MessagesBackend {
+    fn run(&self, request: &ProviderRequest) -> (Vec<TransportEvent>, TransportOutcome) {
+        self.run_model(request, &default_row(&request.model))
+    }
+}
 
 struct Fixed(Option<&'static str>);
 
@@ -90,12 +125,13 @@ fn mock(replies: Vec<(u16, String)>) -> (String, Arc<Mutex<Vec<Seen>>>) {
 fn backend(url: String, key: Option<&'static str>) -> MessagesBackend {
     MessagesBackend::with_parts(
         MessagesConfig {
-            key_credential: "claude-key".to_string(),
+            provider_id: PROVIDER.to_string(),
+            base_url: url,
+            key_credential: Some("claude-key".to_string()),
             deadline: Duration::from_secs(10),
             max_response_bytes: 1 << 20,
         },
-        Box::new(Fixed(key)),
-        url,
+        Some(Box::new(Fixed(key))),
     )
 }
 
@@ -583,68 +619,113 @@ fn t_c0_schema_by_forced_tool() {
 }
 
 #[test]
-fn a_required_tool_choice_is_any_where_accepted_and_never_touches_system() {
-    for model in [
-        "claude-haiku-5-5",
-        "claude-opus-5",
-        "claude-sonnet-5",
-        "claude-opus-4-8",
-        "claude-haiku-4-5-20251001",
-        "claude-sonnet-4-5-20250929",
-    ] {
-        let mut asked = request();
-        asked.model = model.to_string();
-        asked.tools = vec![weather_tool()];
-        asked.parallel_tool_calls = true;
-        let auto = render(&asked).unwrap();
-        asked.tool_choice = ToolChoice::Required;
-        let body = render(&asked).unwrap();
-        assert_eq!(body["tool_choice"], json!({"type": "any"}), "{model}");
-        assert_eq!(body["system"], auto["system"], "{model}");
-        assert_eq!(body["system"].as_array().unwrap().len(), 1);
-        asked.parallel_tool_calls = false;
-        assert_eq!(
-            render(&asked).unwrap()["tool_choice"],
-            json!({"type": "any", "disable_parallel_tool_use": true}),
-            "{model}"
-        );
-    }
-}
+fn model_row_policies_gate_forced_tool_choice_output_schema_and_efforts() {
+    // 1. ForcedToolChoice::Always accepts Required even when thinking is active.
+    let mut always_row = default_row(MODEL);
+    always_row.forced_tool_choice = ForcedToolChoice::Always;
+    let mut asked = request();
+    asked.tools = vec![weather_tool()];
+    asked.tool_choice = ToolChoice::Required;
+    asked.reasoning_effort = Some(ReasoningEffort::Low);
+    asked.parallel_tool_calls = true;
+    let auto = {
+        let mut a = asked.clone();
+        a.tool_choice = ToolChoice::Auto;
+        super::render(&a, PROVIDER, &always_row).unwrap()
+    };
+    let body = super::render(&asked, PROVIDER, &always_row).unwrap();
+    assert_eq!(body["tool_choice"], json!({"type": "any"}));
+    assert_eq!(body["system"], auto["system"]);
+    asked.parallel_tool_calls = false;
+    assert_eq!(
+        super::render(&asked, PROVIDER, &always_row).unwrap()["tool_choice"],
+        json!({"type": "any", "disable_parallel_tool_use": true})
+    );
 
-#[test]
-fn a_required_tool_choice_is_refused_on_a_model_that_rejects_it() {
-    for model in [
-        "claude-sonnet-5-5",
-        "claude-opus-5-5",
-        "claude-fable-5-2",
-        "claude-mythos-5-1",
-        "claude-unheard-of-9",
-    ] {
-        let mut asked = request();
-        asked.model = model.to_string();
-        asked.tools = vec![weather_tool()];
-        asked.tool_choice = ToolChoice::Required;
-        let refusal = render(&asked).unwrap_err();
-        assert!(
-            refusal.contains("required tool choice"),
-            "{model}: {refusal}"
-        );
-        // Auto is still served, with the same system block.
-        asked.tool_choice = ToolChoice::Auto;
-        assert_eq!(
-            render(&asked).unwrap()["system"].as_array().unwrap().len(),
-            1
-        );
-    }
-    // Over the wire: a typed refusal, no request sent.
+    // 2. ForcedToolChoice::Never refuses Required before sending.
+    let mut never_row = default_row(MODEL);
+    never_row.forced_tool_choice = ForcedToolChoice::Never;
     let (url, seen) = mock(vec![(200, answer(json!([]), "end_turn", plain_usage()))]);
     let mut asked = request();
     asked.tools = vec![weather_tool()];
     asked.tool_choice = ToolChoice::Required;
-    let (events, outcome) = backend(url, Some(KEY)).run(&asked);
+    let (events, outcome) = backend(url, Some(KEY)).run_model(&asked, &never_row);
     assert!(events.is_empty());
     assert_eq!(failure_of(&outcome).0, FailureKind::InvalidRequest);
     assert!(seen.lock().unwrap().is_empty());
+
+    // 3. ForcedToolChoice::WithoutThinking refuses Required iff resolved effort is Some.
+    let mut without_thinking = default_row(MODEL);
+    without_thinking.forced_tool_choice = ForcedToolChoice::WithoutThinking;
+    without_thinking.unset_effort = Some("default-think".to_string());
+
+    // Active via explicit reasoning_effort -> refused before sending.
+    let (url, seen) = mock(vec![]);
+    let mut asked = request();
+    asked.tools = vec![weather_tool()];
+    asked.tool_choice = ToolChoice::Required;
+    asked.reasoning_effort = Some(ReasoningEffort::Low);
+    let (_, outcome) = backend(url, Some(KEY)).run_model(&asked, &without_thinking);
+    assert_eq!(failure_of(&outcome).0, FailureKind::InvalidRequest);
+    assert!(seen.lock().unwrap().is_empty());
+
+    // Active via unset_effort -> refused before sending.
+    let (url, seen) = mock(vec![]);
+    asked.reasoning_effort = None;
+    let (_, outcome) = backend(url, Some(KEY)).run_model(&asked, &without_thinking);
+    assert_eq!(failure_of(&outcome).0, FailureKind::InvalidRequest);
+    assert!(seen.lock().unwrap().is_empty());
+
+    // Thinking inactive (unset_effort is None and request effort is None) -> accepted.
+    without_thinking.unset_effort = None;
+    let body = super::render(&asked, PROVIDER, &without_thinking).unwrap();
+    assert_eq!(body["tool_choice"], json!({"type": "any"}));
+
+    // 4. OutputSchemaSupport::None refuses output_schema_json before sending.
+    let mut no_schema_row = default_row(MODEL);
+    no_schema_row.output_schema = OutputSchemaSupport::None;
+    let (url, seen) = mock(vec![]);
+    let mut asked = request();
+    asked.output_schema_json = Some(r#"{"type":"object"}"#.to_string());
+    let (events, outcome) = backend(url, Some(KEY)).run_model(&asked, &no_schema_row);
+    assert!(events.is_empty());
+    assert_eq!(failure_of(&outcome).0, FailureKind::InvalidRequest);
+    assert!(seen.lock().unwrap().is_empty());
+
+    // 5. EffortMap maps efforts to custom wire values, refuses unmapped, and uses unset_effort.
+    let mut effort_row = default_row(MODEL);
+    effort_row.efforts = EffortMap {
+        low: Some("lo-wire".to_string()),
+        medium: None,
+        high: Some("hi-wire".to_string()),
+        max: None,
+    };
+    effort_row.unset_effort = Some("default-wire".to_string());
+
+    let mut asked = request();
+    asked.reasoning_effort = Some(ReasoningEffort::Low);
+    let rendered = super::render(&asked, PROVIDER, &effort_row).unwrap();
+    assert_eq!(rendered["thinking"], json!({"type": "adaptive"}));
+    assert_eq!(rendered["output_config"]["effort"], "lo-wire");
+
+    // Unmapped effort refuses before sending.
+    let (url, seen) = mock(vec![]);
+    asked.reasoning_effort = Some(ReasoningEffort::Medium);
+    let (events, outcome) = backend(url, Some(KEY)).run_model(&asked, &effort_row);
+    assert!(events.is_empty());
+    assert_eq!(failure_of(&outcome).0, FailureKind::InvalidRequest);
+    assert!(seen.lock().unwrap().is_empty());
+
+    // Request effort None -> applies unset_effort when Some, omits when None.
+    asked.reasoning_effort = None;
+    let with_unset = super::render(&asked, PROVIDER, &effort_row).unwrap();
+    assert_eq!(with_unset["thinking"], json!({"type": "adaptive"}));
+    assert_eq!(with_unset["output_config"]["effort"], "default-wire");
+
+    effort_row.unset_effort = None;
+    let without_unset = super::render(&asked, PROVIDER, &effort_row).unwrap();
+    assert!(without_unset.get("thinking").is_none());
+    assert!(without_unset.get("output_config").is_none());
 }
 
 #[test]
@@ -838,12 +919,13 @@ fn a_dead_endpoint_and_a_slow_one_are_typed() {
     let url = format!("http://{}", silent.local_addr().unwrap());
     let slow = MessagesBackend::with_parts(
         MessagesConfig {
-            key_credential: "claude-key".to_string(),
+            provider_id: PROVIDER.to_string(),
+            base_url: url,
+            key_credential: Some("claude-key".to_string()),
             deadline: Duration::from_millis(200),
             max_response_bytes: 1 << 20,
         },
-        Box::new(Fixed(Some(KEY))),
-        url,
+        Some(Box::new(Fixed(Some(KEY)))),
     );
     let (_, outcome) = slow.run(&request());
     assert_eq!(failure_of(&outcome).0, FailureKind::Timeout);
@@ -872,12 +954,13 @@ fn a_response_over_its_cap_is_a_provider_failure() {
     let (url, _) = mock(vec![(200, reply)]);
     let small = MessagesBackend::with_parts(
         MessagesConfig {
-            key_credential: "claude-key".to_string(),
+            provider_id: PROVIDER.to_string(),
+            base_url: url,
+            key_credential: Some("claude-key".to_string()),
             deadline: Duration::from_secs(10),
             max_response_bytes: 1024,
         },
-        Box::new(Fixed(Some(KEY))),
-        url,
+        Some(Box::new(Fixed(Some(KEY)))),
     );
     let (_, outcome) = small.run(&request());
     let (kind, message, _) = failure_of(&outcome);
@@ -1027,15 +1110,41 @@ fn tool_results_come_first_in_their_user_message() {
 #[test]
 fn no_key_means_no_request_and_no_readiness() {
     let (url, seen) = mock(vec![(200, answer(json!([]), "end_turn", plain_usage()))]);
-    let keyless = backend(url, None);
-    assert_eq!(keyless.ready(), Err("token_credential"));
-    let (events, outcome) = keyless.run(&request());
+    let missing_key = backend(url, None);
+    assert_eq!(missing_key.ready(), Err("token_credential"));
+    let (events, outcome) = missing_key.run(&request());
     assert!(events.is_empty());
     let (kind, _, usage) = failure_of(&outcome);
     assert_eq!(kind, FailureKind::Authentication);
     assert!(usage.is_some());
     assert!(seen.lock().unwrap().is_empty());
     assert_eq!(backend("http://x".to_string(), Some(KEY)).ready(), Ok(()));
+
+    // Keyless loopback (`keys: None`) is ready and sends no `x-api-key` header.
+    let (url, seen) = mock(vec![(
+        200,
+        answer(
+            json!([{"type": "text", "text": "local ok"}]),
+            "end_turn",
+            plain_usage(),
+        ),
+    )]);
+    let keyless = MessagesBackend::with_parts(
+        MessagesConfig {
+            provider_id: PROVIDER.to_string(),
+            base_url: url,
+            key_credential: None,
+            deadline: Duration::from_secs(10),
+            max_response_bytes: 1 << 20,
+        },
+        None,
+    );
+    assert_eq!(keyless.ready(), Ok(()));
+    let (_, outcome) = keyless.run(&request());
+    assert_eq!(*completed(&outcome).0, StopReason::EndTurn);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].header("x-api-key"), None);
 }
 
 #[test]
@@ -1054,7 +1163,6 @@ fn the_key_is_in_the_header_only() {
     assert_eq!(seen[0].header("x-api-key"), Some(KEY));
     assert!(!seen[0].body.to_string().contains(KEY));
     assert!(!format!("{events:?} {outcome:?}").contains(KEY));
-    assert_eq!(backend.plan_quota(), None);
 }
 
 #[test]
@@ -1077,7 +1185,10 @@ fn a_call_through_the_serve_loop_reaches_the_caller_as_a_valid_result() {
         json!({"input_tokens": 3, "cache_read_input_tokens": 10, "output_tokens": 4}),
     );
     let (url, _) = mock(vec![(200, reply)]);
-    let backend = Arc::new(backend(url, Some(KEY)));
+    let router = Arc::new(
+        RouterBackend::from_backends([backend(url, Some(KEY))], None, vec![default_row(MODEL)])
+            .unwrap(),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap();
     let admission = CallerAdmission::new(
@@ -1100,7 +1211,7 @@ fn a_call_through_the_serve_loop_reaches_the_caller_as_a_valid_result() {
     let _ = std::fs::remove_file(&store);
     let frame = limits.max_frame_bytes;
     let routes = ProviderRoutes::new([(MODEL.to_string(), PROVIDER.to_string())]).unwrap();
-    thread::spawn(move || serve(listener, limits, vec![admission], &store, routes, backend));
+    thread::spawn(move || serve(listener, limits, vec![admission], &store, routes, router));
 
     let mut asked = request();
     asked.tools = vec![weather_tool()];
