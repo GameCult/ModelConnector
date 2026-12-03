@@ -13,8 +13,8 @@ use crate::contract::{
 };
 use crate::envelope::{
     EnvelopeKind, MAX_IDENTITY_BYTES, ServiceError, TransportEnvelope, decrypt_invocation,
-    decrypt_usage_readout_request, encode_result_frame, encode_usage_readout_response_frame,
-    encrypt_result, encrypt_usage_readout, validate_envelope,
+    decrypt_result, decrypt_usage_readout_request, encode_result_frame,
+    encode_usage_readout_response_frame, encrypt_result, encrypt_usage_readout, validate_envelope,
 };
 use crate::readout::{PlanQuotaSnapshot, UsageReadout};
 
@@ -415,7 +415,10 @@ impl TransportService {
         let security = caller.security.clone();
         let max_concurrent_requests = caller.max_concurrent_requests;
         let connection_key_epoch = caller.connection_key_epoch;
+        let max_payload_bytes = caller.max_payload_bytes;
+        let max_output_tokens = caller.max_output_tokens;
         let invocation = decrypt_invocation(envelope, &security)?;
+        let model_allowed = caller.allowed_models.contains(&invocation.request.model);
         if envelope.request_id.len() > MAX_IDENTITY_BYTES {
             let refusal = encrypt_result(
                 &TransportResult::refused(&invocation, Refusal::Malformed),
@@ -427,29 +430,12 @@ impl TransportService {
                 Err(ServiceError::FrameBound)
             };
         }
-        if envelope.ciphertext.len() > caller.max_payload_bytes {
+        if envelope.ciphertext.len() > max_payload_bytes {
             return self.reply_refusal(&invocation, Refusal::PayloadBound, &security);
         }
         if let Err(error) = invocation.validate(now_unix_ms, self.max_expiry_skew_ms) {
             return self.reply_refusal(&invocation, contract_refusal(&error), &security);
         }
-        let Some(provider) = caller
-            .allowed_models
-            .contains(&invocation.request.model)
-            .then(|| self.routes.provider_for(&invocation.request.model))
-            .flatten()
-            .map(str::to_string)
-        else {
-            return self.reply_refusal(&invocation, Refusal::ModelNotAllowed, &security);
-        };
-        if invocation.request.max_output_tokens > caller.max_output_tokens {
-            return self.reply_refusal(&invocation, Refusal::OutputBound, &security);
-        }
-        let (request, foreign_reasoning_dropped) =
-            match partition_reasoning(&invocation.request, &provider) {
-                Ok(partition) => partition,
-                Err(refusal) => return self.reply_refusal(&invocation, refusal, &security),
-            };
         let identity = RequestIdentity {
             caller_runtime_id: invocation.caller_runtime_id.clone(),
             request_id: invocation.request_id().to_string(),
@@ -469,11 +455,21 @@ impl TransportService {
                     if fits_frame(response, max_frame_bytes)? {
                         return Ok(TransportAdmission::Reply(response.clone()));
                     }
-                    let stand_in = self.seal_stand_in(
+                    let foreign_reasoning_dropped =
+                        match decrypt_result(response, &security, &invocation)?.disposition {
+                            TransportDisposition::Transported { receipt, .. } => {
+                                receipt.foreign_reasoning_dropped
+                            }
+                            TransportDisposition::Refused(_) => {
+                                return Err(ServiceError::InvalidReplayRecord);
+                            }
+                        };
+                    let stand_in = seal_stand_in(
                         &invocation,
                         &security,
                         max_frame_bytes,
                         FailureKind::ResultSize,
+                        foreign_reasoning_dropped,
                     )?;
                     self.replay_store
                         .put(
@@ -498,6 +494,21 @@ impl TransportService {
                 }
             };
         }
+        let Some(provider) = model_allowed
+            .then(|| self.routes.provider_for(&invocation.request.model))
+            .flatten()
+            .map(str::to_string)
+        else {
+            return self.reply_refusal(&invocation, Refusal::ModelNotAllowed, &security);
+        };
+        if invocation.request.max_output_tokens > max_output_tokens {
+            return self.reply_refusal(&invocation, Refusal::OutputBound, &security);
+        }
+        let (request, foreign_reasoning_dropped) =
+            match partition_reasoning(&invocation.request, &provider) {
+                Ok(partition) => partition,
+                Err(refusal) => return self.reply_refusal(&invocation, refusal, &security),
+            };
         // The provider's own refusal binds new work only: a request already
         // recorded is answered whatever the provider says now.
         if provider_rejects(plan, &provider, now_unix_ms) {
@@ -587,6 +598,7 @@ impl TransportService {
             .ok_or(ServiceError::CallerNotAdmitted)?;
         let security = caller.security.clone();
         let connection_key_epoch = caller.connection_key_epoch;
+        let foreign_reasoning_dropped = claim.call.receipt.foreign_reasoning_dropped;
         // A result the service refuses (not a transported result, not bound to
         // this invocation, or carrying a provider tag or drop count the call
         // did not derive) is answered like an oversized one: a typed failure
@@ -602,22 +614,24 @@ impl TransportService {
                 // Nothing is recorded when even the stand-in cannot be
                 // carried, but the caller's slot is not held by a request
                 // that can no longer finish.
-                self.seal_stand_in(
+                seal_stand_in(
                     invocation,
                     &security,
                     max_frame_bytes,
                     FailureKind::ResultSize,
+                    foreign_reasoning_dropped,
                 )
                 .inspect_err(|_| {
                     self.live.remove(&identity);
                 })?
             }
         } else {
-            self.seal_stand_in(
+            seal_stand_in(
                 invocation,
                 &security,
                 max_frame_bytes,
                 FailureKind::Provider,
+                foreign_reasoning_dropped,
             )
             .inspect_err(|_| {
                 self.live.remove(&identity);
@@ -646,39 +660,6 @@ impl TransportService {
         Ok(response)
     }
 
-    /// The `result_size` failure sealed for `invocation`, if it fits the frame.
-    fn seal_stand_in(
-        &self,
-        invocation: &TransportInvocation,
-        security: &TransportKey,
-        max_frame_bytes: usize,
-        kind: FailureKind,
-    ) -> Result<TransportEnvelope, ServiceError> {
-        let provider = self
-            .routes
-            .provider_for(&invocation.request.model)
-            .ok_or(ServiceError::InvalidCompletion)?;
-        let (_, foreign_reasoning_dropped) = partition_reasoning(&invocation.request, provider)
-            .map_err(|_| ServiceError::InvalidCompletion)?;
-        let stand_in = encrypt_result(
-            &stand_in_failure(
-                &invocation.caller_runtime_id,
-                invocation.request_id(),
-                &invocation.request.model,
-                invocation.native_request_sha256,
-                invocation.provider_request_sha256,
-                foreign_reasoning_dropped,
-                kind,
-            ),
-            security,
-        )?;
-        if fits_frame(&stand_in, max_frame_bytes)? {
-            Ok(stand_in)
-        } else {
-            Err(ServiceError::FrameBound)
-        }
-    }
-
     /// Whether `result` is the answer to this claim's call: transported,
     /// bound to the caller's invocation, and carrying the provider tag and
     /// drop count the service derived.
@@ -704,6 +685,35 @@ impl TransportService {
             &TransportResult::refused(invocation, refusal),
             security,
         )?))
+    }
+}
+
+/// The `result_size` or `provider` stand-in failure sealed for `invocation`, if
+/// it fits the frame, carrying the already-derived drop count without
+/// re-consulting live routes.
+fn seal_stand_in(
+    invocation: &TransportInvocation,
+    security: &TransportKey,
+    max_frame_bytes: usize,
+    kind: FailureKind,
+    foreign_reasoning_dropped: u32,
+) -> Result<TransportEnvelope, ServiceError> {
+    let stand_in = encrypt_result(
+        &stand_in_failure(
+            &invocation.caller_runtime_id,
+            invocation.request_id(),
+            &invocation.request.model,
+            invocation.native_request_sha256,
+            invocation.provider_request_sha256,
+            foreign_reasoning_dropped,
+            kind,
+        ),
+        security,
+    )?;
+    if fits_frame(&stand_in, max_frame_bytes)? {
+        Ok(stand_in)
+    } else {
+        Err(ServiceError::FrameBound)
     }
 }
 
@@ -2526,5 +2536,247 @@ mod tests {
                 .unwrap(),
             TransportAdmission::Execute(_)
         ));
+    }
+
+    #[test]
+    fn replay_succeeds_after_removing_model_from_routes_and_allowed_models() {
+        let store = TestStore::new();
+        let mut service = two_route_service(&store, 4);
+        let invocation = invocation_for_model("b1-replay", "model-a", 1_000, vec![user("hi")]);
+        let TransportAdmission::Execute(claim) = service
+            .begin_unplanned(&raw_envelope(&invocation), 1_000, FRAME)
+            .unwrap()
+        else {
+            panic!("first invocation must execute");
+        };
+        assert_eq!(claim.call().receipt.provider, "p");
+        let recorded = service
+            .complete(*claim, text_result(claim.call(), "done"), FRAME)
+            .unwrap();
+        drop(service);
+
+        let routes_without_a =
+            ProviderRoutes::new([("model-b".to_string(), "q".to_string())]).unwrap();
+        let admission_without_a = CallerAdmission::new(
+            CALLER,
+            KEY,
+            1,
+            ["model-b".to_string()],
+            4,
+            64 * 1024,
+            32_768,
+        )
+        .unwrap();
+        let mut reopened =
+            TransportService::open(&store.path, routes_without_a, [admission_without_a], 5_000)
+                .unwrap();
+
+        let TransportAdmission::Reply(replay) = reopened
+            .begin_unplanned(&raw_envelope(&invocation), 1_000, FRAME)
+            .unwrap()
+        else {
+            panic!("completed request must replay even after model removal");
+        };
+        assert_eq!(replay, recorded);
+        let TransportDisposition::Transported { receipt, .. } =
+            decrypt_result(&replay, &security(KEY), &invocation)
+                .unwrap()
+                .disposition
+        else {
+            panic!("expected transported result");
+        };
+        assert_eq!(receipt.provider, "p");
+
+        let conflict = invocation_for_model("b1-replay", "model-a", 1_000, vec![user("changed")]);
+        let conflict_reply = reopened
+            .begin_unplanned(&raw_envelope(&conflict), 1_000, FRAME)
+            .unwrap();
+        assert_eq!(
+            refusal_of(conflict_reply, &conflict),
+            Refusal::ReplayConflict
+        );
+
+        let fresh_a = invocation_for_model("b1-fresh", "model-a", 1_000, vec![user("hi")]);
+        let fresh_reply = reopened
+            .begin_unplanned(&raw_envelope(&fresh_a), 1_000, FRAME)
+            .unwrap();
+        assert_eq!(refusal_of(fresh_reply, &fresh_a), Refusal::ModelNotAllowed);
+    }
+
+    #[test]
+    fn replay_succeeds_after_switching_route_with_inflight_reasoning_state() {
+        let store = TestStore::new();
+        let mut service = two_route_service(&store, 4);
+        let invocation = invocation_for_model(
+            "b2-replay",
+            "model-a",
+            1_000,
+            vec![user("turn"), state("p", "model-a", 1)],
+        );
+        let TransportAdmission::Execute(claim) = service
+            .begin_unplanned(&raw_envelope(&invocation), 1_000, FRAME)
+            .unwrap()
+        else {
+            panic!("first invocation with p state on p-routed model-a must execute");
+        };
+        let recorded = service
+            .complete(*claim, text_result(claim.call(), "done"), FRAME)
+            .unwrap();
+        drop(service);
+
+        let switched_routes = ProviderRoutes::new([
+            ("model-a".to_string(), "q".to_string()),
+            ("model-b".to_string(), "q".to_string()),
+        ])
+        .unwrap();
+        let admission = CallerAdmission::new(
+            CALLER,
+            KEY,
+            1,
+            ["model-a".to_string(), "model-b".to_string()],
+            4,
+            64 * 1024,
+            32_768,
+        )
+        .unwrap();
+        let mut reopened =
+            TransportService::open(&store.path, switched_routes, [admission], 5_000).unwrap();
+
+        let TransportAdmission::Reply(replay) = reopened
+            .begin_unplanned(&raw_envelope(&invocation), 1_000, FRAME)
+            .unwrap()
+        else {
+            panic!("completed request must replay even after route switch p -> q");
+        };
+        assert_eq!(replay, recorded);
+
+        let fresh_p_on_q = invocation_for_model(
+            "b2-fresh",
+            "model-a",
+            1_000,
+            vec![user("turn"), state("p", "model-a", 1)],
+        );
+        let refused = reopened
+            .begin_unplanned(&raw_envelope(&fresh_p_on_q), 1_000, FRAME)
+            .unwrap();
+        assert_eq!(
+            refusal_of(refused, &fresh_p_on_q),
+            Refusal::ForeignReasoningState
+        );
+    }
+
+    #[test]
+    fn oversized_replay_at_narrowed_frame_keeps_original_drop_count_after_route_change_or_removal()
+    {
+        let store = TestStore::new();
+        let mut service = two_route_service(&store, 4);
+
+        // Case 1: originally 0 dropped on route p; route switches p -> q before narrowed replay.
+        let zero_dropped = invocation_for_model(
+            "b3-rerouted",
+            "model-a",
+            1_000,
+            vec![state("p", "model-a", 1), user("turn")],
+        );
+        let TransportAdmission::Execute(claim_zero) = service
+            .begin_unplanned(&raw_envelope(&zero_dropped), 1_000, FRAME)
+            .unwrap()
+        else {
+            panic!("expected execution claim");
+        };
+        assert_eq!(claim_zero.call().foreign_reasoning_dropped(), 0);
+        let big_zero = text_result(claim_zero.call(), &"y".repeat(4000));
+        service.complete(*claim_zero, big_zero, FRAME).unwrap();
+
+        // Case 2: originally 1 dropped on route p; model-a is removed before narrowed replay.
+        let one_dropped = invocation_for_model(
+            "b3-removed",
+            "model-a",
+            1_000,
+            vec![state("q", "model-b", 1), user("turn")],
+        );
+        let TransportAdmission::Execute(claim_one) = service
+            .begin_unplanned(&raw_envelope(&one_dropped), 1_000, FRAME)
+            .unwrap()
+        else {
+            panic!("expected execution claim");
+        };
+        assert_eq!(claim_one.call().foreign_reasoning_dropped(), 1);
+        let big_one = text_result(claim_one.call(), &"y".repeat(4000));
+        service.complete(*claim_one, big_one, FRAME).unwrap();
+        drop(service);
+
+        let switched_routes = ProviderRoutes::new([
+            ("model-a".to_string(), "q".to_string()),
+            ("model-b".to_string(), "q".to_string()),
+        ])
+        .unwrap();
+        let admission_both = CallerAdmission::new(
+            CALLER,
+            KEY,
+            1,
+            ["model-a".to_string(), "model-b".to_string()],
+            4,
+            64 * 1024,
+            32_768,
+        )
+        .unwrap();
+        let mut rerouted =
+            TransportService::open(&store.path, switched_routes, [admission_both], 5_000).unwrap();
+        let TransportAdmission::Reply(stand_in_zero) = rerouted
+            .begin_unplanned(&raw_envelope(&zero_dropped), 1_000, 2000)
+            .unwrap()
+        else {
+            panic!("expected stand-in replay for rerouted oversized record");
+        };
+        let TransportDisposition::Transported { receipt, .. } =
+            decrypt_result(&stand_in_zero, &security(KEY), &zero_dropped)
+                .unwrap()
+                .disposition
+        else {
+            panic!("expected transported stand-in");
+        };
+        assert_eq!(receipt.provider, STAND_IN_PROVIDER);
+        assert_eq!(receipt.foreign_reasoning_dropped, 0);
+        drop(rerouted);
+
+        let routes_without_a =
+            ProviderRoutes::new([("model-b".to_string(), "q".to_string())]).unwrap();
+        let admission_without_a = CallerAdmission::new(
+            CALLER,
+            KEY,
+            1,
+            ["model-b".to_string()],
+            4,
+            64 * 1024,
+            32_768,
+        )
+        .unwrap();
+        let mut removed =
+            TransportService::open(&store.path, routes_without_a, [admission_without_a], 5_000)
+                .unwrap();
+        let TransportAdmission::Reply(stand_in_one) = removed
+            .begin_unplanned(&raw_envelope(&one_dropped), 1_000, 2000)
+            .unwrap()
+        else {
+            panic!("expected stand-in replay for unrouted oversized record");
+        };
+        let TransportDisposition::Transported { receipt, .. } =
+            decrypt_result(&stand_in_one, &security(KEY), &one_dropped)
+                .unwrap()
+                .disposition
+        else {
+            panic!("expected transported stand-in");
+        };
+        assert_eq!(receipt.provider, STAND_IN_PROVIDER);
+        assert_eq!(receipt.foreign_reasoning_dropped, 1);
+
+        let TransportAdmission::Reply(replayed_stand_in) = removed
+            .begin_unplanned(&raw_envelope(&one_dropped), 1_000, FRAME)
+            .unwrap()
+        else {
+            panic!("expected persisted stand-in replay");
+        };
+        assert_eq!(replayed_stand_in, stand_in_one);
     }
 }

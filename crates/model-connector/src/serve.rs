@@ -578,6 +578,11 @@ mod tests {
     }
 
     #[test]
+    fn plan_quota_defaults_to_none() {
+        assert_eq!(CountingBackend::new(true).plan_quota(), None);
+    }
+
+    #[test]
     fn a_backend_with_no_plan_reads_out_none() {
         let store = TestStore::new();
         let (client, _) = start(CountingBackend::new(true), &store);
