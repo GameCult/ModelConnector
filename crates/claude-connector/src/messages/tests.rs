@@ -3,7 +3,7 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use model_connector::{ProviderBackend, ReasoningEffort, ToolDefinition};
+use model_connector::{ReasoningEffort, ToolDefinition};
 use zeroize::Zeroizing;
 
 use super::*;

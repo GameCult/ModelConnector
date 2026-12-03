@@ -7,7 +7,7 @@ use std::time::Duration;
 use model_connector::{
     CallerAdmission, ProviderBackend, ProviderRoutes, ReasoningEffort, StopReason, ToolDefinition,
     TransportAdmission, TransportDisposition, TransportInvocation, TransportKey, TransportReceipt,
-    TransportService, decrypt_result, encrypt_invocation,
+    TransportResult, TransportService, decrypt_result, encrypt_invocation,
 };
 
 use super::*;

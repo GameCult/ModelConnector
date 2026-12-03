@@ -864,10 +864,9 @@ fn serve_bound_with(
     // The meter is running before the first lease can ask, so that lease can
     // wait for its first read. When no ClaudeCodeCli entry is configured, no
     // meter runs and the cell stays empty.
-    let quota = router.cli_backend().map_or_else(
-        || Arc::new(crate::QuotaCell::new()),
-        ClaudeCodeBackend::quota,
-    );
+    let quota = router
+        .cli_backend()
+        .map_or_else(|| Arc::new(crate::QuotaCell::new()), |c| c.quota());
     if let Some(claude) = router.cli_backend() {
         meter::start(quota.clone(), Box::new(claude.clone()))
             .map_err(|_| ConfigError::Serving("meter"))?;
@@ -1118,7 +1117,7 @@ mod tests {
         request_id: &str,
         model: &str,
         input: Vec<model_connector::InputItem>,
-    ) -> model_connector::TransportEnvelope {
+    ) -> model_connector::TransportResult {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1623,10 +1622,9 @@ mod tests {
         );
         assert!(matches!(
             msg_inflight.disposition,
-            model_connector::TransportDisposition::Refused {
-                refusal: model_connector::Refusal::ForeignReasoningState,
-                ..
-            }
+            model_connector::TransportDisposition::Refused(
+                model_connector::Refusal::ForeignReasoningState
+            )
         ));
         let msg_2 = invoke(
             &client,
@@ -1653,10 +1651,9 @@ mod tests {
         );
         assert!(matches!(
             cli_inflight.disposition,
-            model_connector::TransportDisposition::Refused {
-                refusal: model_connector::Refusal::ForeignReasoningState,
-                ..
-            }
+            model_connector::TransportDisposition::Refused(
+                model_connector::Refusal::ForeignReasoningState
+            )
         ));
         let cli_3 = invoke(
             &client,
@@ -1683,10 +1680,9 @@ mod tests {
         );
         assert!(matches!(
             cli_rejected.disposition,
-            model_connector::TransportDisposition::Refused {
-                refusal: model_connector::Refusal::ProviderRejected,
-                ..
-            }
+            model_connector::TransportDisposition::Refused(
+                model_connector::Refusal::ProviderRejected
+            )
         ));
         let msg_3 = invoke(
             &client,
