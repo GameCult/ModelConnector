@@ -22,7 +22,10 @@ mod stream;
 mod unit;
 
 pub use backend::{ClaudeCodeBackend, CredentialTokenSource, StderrSink, TokenSource};
-pub use config::{ClaudeAuth, ClaudeCodeConfig, ClaudeCodeLimits};
+pub use config::{
+    ClaudeCodeConfig, ClaudeCodeLimits, EffortMap, ForcedToolChoice, ModelRow,
+    OutputSchemaSupport, ProviderEntry, ProviderWire,
+};
 pub use daemon::{
     ClaudeConnectorConfig, ConfigError, LeaseHolderConfig, check_ready, load_config, write_config,
 };

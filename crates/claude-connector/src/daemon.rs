@@ -4,33 +4,38 @@
 //! them. Validation errors name a field and never echo a value.
 
 use std::collections::BTreeSet;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cultcache_rs::{CultCache, DatabaseEntry, SingleFileMessagePackBackingStore};
+#[cfg(unix)]
+use model_connector::ProviderBackend;
 use model_connector::{
-    CallerAdmission, CallerConfig, LeaseScope, MIN_PAYLOAD_BYTES, ProviderBackend, ProviderRoutes,
-    ServeError, ServeLimits, ServiceError, TransportService, load_admissions, serve_service,
+    CallerAdmission, CallerConfig, LeaseScope, MAX_IDENTITY_BYTES, MIN_PAYLOAD_BYTES,
+    ProviderRoutes, ServeError, ServeLimits, ServiceError, TransportService, load_admissions,
+    serve_service,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::backend::readiness;
 #[cfg(target_os = "linux")]
 use crate::lease::{LeaseHolder, LeaseLimits, serve_leases, user_uid};
+#[cfg(unix)]
+use crate::meter;
 #[cfg(target_os = "linux")]
 use crate::unit::SystemdUnits;
 #[cfg(unix)]
-use crate::meter;
+use crate::{MessagesBackend, MessagesConfig};
 use crate::{
-    ClaudeAuth, ClaudeCodeBackend, ClaudeCodeConfig, ClaudeCodeLimits, CredentialTokenSource,
-    MessagesBackend, MessagesConfig, StderrSink,
+    ClaudeCodeBackend, ClaudeCodeConfig, ClaudeCodeLimits, CredentialTokenSource, ModelRow,
+    ProviderEntry, ProviderWire, StderrSink, TokenSource,
 };
 
 const CONFIG_KEY: &str = "runtime";
-const MODEL_PREFIX: &str = "claude-";
 
 /// A unix account that may lease the subscription token, the provider and full
 /// systemd unit its process must run in, its exclusivity scope, and the
@@ -47,7 +52,7 @@ pub struct LeaseHolderConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
-#[cultcache(type = "gamecult.model_connector.claude_connector_config.v2")]
+#[cultcache(type = "gamecult.model_connector.connector_config.v3")]
 pub struct ClaudeConnectorConfig {
     /// A loopback socket address.
     #[cultcache(key = 0)]
@@ -55,63 +60,35 @@ pub struct ClaudeConnectorConfig {
     #[cultcache(key = 1)]
     pub replay_store: PathBuf,
     #[cultcache(key = 2)]
-    pub claude_binary: PathBuf,
-    #[cultcache(key = 3)]
-    pub claude_binary_sha256: [u8; 32],
-    #[cultcache(key = 4)]
-    pub work_dir: PathBuf,
-    #[cultcache(key = 5)]
-    pub config_dir: PathBuf,
-    /// Where each call's system prompt is staged: a directory the connector
-    /// owns, mode 0700.
-    #[cultcache(key = 6)]
-    pub prompt_dir: PathBuf,
-    #[cultcache(key = 7)]
-    pub instance: String,
-    /// The name of the systemd credential that holds the child's token.
-    #[cultcache(key = 8)]
-    pub token_credential: String,
-    #[cultcache(key = 9)]
-    pub deadline_ms: u64,
-    #[cultcache(key = 10)]
-    pub max_line_bytes: usize,
-    #[cultcache(key = 11)]
-    pub max_total_bytes: usize,
-    #[cultcache(key = 12)]
-    pub stderr_tail_bytes: usize,
-    #[cultcache(key = 13)]
     pub max_frame_bytes: usize,
-    #[cultcache(key = 14)]
+    #[cultcache(key = 3)]
     pub max_connections: usize,
-    #[cultcache(key = 15)]
+    #[cultcache(key = 4)]
     pub socket_timeout_ms: u64,
-    #[cultcache(key = 16)]
+    #[cultcache(key = 5)]
     pub max_expiry_skew_ms: u64,
+    /// Configured upstream providers; each carries its own credential and wire parameters.
+    #[cultcache(key = 6)]
+    pub providers: Vec<ProviderEntry>,
+    /// Caller-facing models, each routed to a configured provider.
+    #[cultcache(key = 7)]
+    pub models: Vec<ModelRow>,
     /// Every caller of this connector: its own connection key and epoch, models,
     /// concurrency, payload and output bounds.
     /// Ids are unique. Handles are bound to the caller that was given them.
-    #[cultcache(key = 17)]
+    #[cultcache(key = 8)]
     pub callers: Vec<CallerConfig>,
     /// Where the credential lease socket is bound (a systemd RuntimeDirectory),
     /// or none when this connector lends no token.
-    #[cultcache(key = 19)]
+    #[cultcache(key = 9)]
     pub lease_socket: Option<PathBuf>,
     /// The accounts allowed to lease, each bound to a configured caller.
     /// Empty exactly when `lease_socket` is none.
-    #[cultcache(key = 20)]
+    #[cultcache(key = 10)]
     pub lease_holders: Vec<LeaseHolderConfig>,
     /// The furthest a lease's expiry may lie from now.
-    #[cultcache(key = 21)]
+    #[cultcache(key = 11)]
     pub lease_max_ms: u64,
-    /// The name of the systemd credential that holds the handle secret (at
-    /// least 32 bytes), the key every handle is authenticated with.
-    #[cultcache(key = 22)]
-    pub handle_secret_credential: String,
-    /// Which credential `token_credential` holds: the subscription token, or an
-    /// Anthropic API key. A document written before this field existed is refused at
-    /// load (the canonical-form check): the installer authors the document again.
-    #[cultcache(key = 23)]
-    pub auth: ClaudeAuth,
 }
 
 /// A refusal. It names the field or stage that failed and nothing the
@@ -129,6 +106,9 @@ pub enum ConfigError {
     /// Something the document names exists but cannot be used now.
     #[error("the configured {0} cannot be used")]
     Unusable(&'static str),
+    /// A configured provider entry exists but cannot be used now.
+    #[error("configured provider {id} field {field} cannot be used")]
+    UnusableEntry { id: String, field: &'static str },
     /// The serve loop failed after it started.
     #[error("the serve loop failed at {0}")]
     Serving(&'static str),
@@ -161,8 +141,8 @@ impl From<ServeError> for ConfigError {
 }
 
 impl ClaudeConnectorConfig {
-    /// The one validation: `config init`, `config check` and `serve` all pass
-    /// through it. Returns the listen address.
+    /// The one validation: `config init`, `config add-provider`, `config add-model`,
+    /// `config check`, and `serve` all pass through it. Returns the listen address.
     pub fn validate(&self) -> Result<SocketAddr, ConfigError> {
         let listen = self
             .listen
@@ -170,38 +150,8 @@ impl ClaudeConnectorConfig {
             .ok()
             .filter(|address| address.ip().is_loopback())
             .ok_or(ConfigError::Invalid("listen"))?;
-        let paths = [
-            ("replay_store", &self.replay_store),
-            ("claude_binary", &self.claude_binary),
-            ("work_dir", &self.work_dir),
-            ("config_dir", &self.config_dir),
-            ("prompt_dir", &self.prompt_dir),
-        ];
-        for (field, path) in paths {
-            if !path.is_absolute() {
-                return Err(ConfigError::Invalid(field));
-            }
-        }
-        if self.claude_binary_sha256 == [0; 32] {
-            return Err(ConfigError::Invalid("claude_binary_sha256"));
-        }
-        if !is_trimmed_nonempty(&self.instance) {
-            return Err(ConfigError::Invalid("instance"));
-        }
-        if !is_credential_name(&self.token_credential) {
-            return Err(ConfigError::Invalid("token_credential"));
-        }
-        if !is_credential_name(&self.handle_secret_credential)
-            || self.handle_secret_credential == self.token_credential
-        {
-            return Err(ConfigError::Invalid("handle_secret_credential"));
-        }
-        if self.deadline_ms == 0
-            || self.max_line_bytes == 0
-            || self.max_total_bytes < self.max_line_bytes
-            || self.stderr_tail_bytes == 0
-        {
-            return Err(ConfigError::Invalid("child limits"));
+        if !self.replay_store.is_absolute() {
+            return Err(ConfigError::Invalid("replay_store"));
         }
         if self.max_frame_bytes == 0
             || self.max_connections == 0
@@ -210,6 +160,139 @@ impl ClaudeConnectorConfig {
         {
             return Err(ConfigError::Invalid("serve limits"));
         }
+
+        if self.providers.is_empty() {
+            return Err(ConfigError::Invalid("providers"));
+        }
+        let mut provider_ids = BTreeSet::new();
+        let mut credential_names = BTreeSet::new();
+        let mut cli_provider: Option<&str> = None;
+        for entry in &self.providers {
+            if !is_valid_identity(&entry.id) || entry.id == "model-connector" {
+                return Err(ConfigError::Invalid("provider_id"));
+            }
+            if !provider_ids.insert(entry.id.as_str()) {
+                return Err(ConfigError::Invalid("providers"));
+            }
+            if let Some(credential) = &entry.credential {
+                if !is_credential_name(credential) {
+                    return Err(ConfigError::Invalid("credential"));
+                }
+                if !credential_names.insert(credential.as_str()) {
+                    return Err(ConfigError::Invalid("credential"));
+                }
+            }
+            match &entry.wire {
+                ProviderWire::AnthropicMessages {
+                    base_url,
+                    deadline_ms,
+                    max_response_bytes,
+                } => {
+                    let is_loopback = validate_base_url(base_url)?;
+                    if !is_loopback && entry.credential.is_none() {
+                        return Err(ConfigError::Invalid("credential"));
+                    }
+                    if *deadline_ms == 0 || *max_response_bytes == 0 {
+                        return Err(ConfigError::Invalid("http limits"));
+                    }
+                }
+                ProviderWire::OpenAiChat { .. } => {
+                    return Err(ConfigError::Invalid("providers"));
+                }
+                ProviderWire::ClaudeCodeCli {
+                    binary,
+                    binary_sha256,
+                    work_dir,
+                    config_dir,
+                    prompt_dir,
+                    handle_secret_credential,
+                    instance,
+                    deadline_ms,
+                    max_line_bytes,
+                    max_total_bytes,
+                    stderr_tail_bytes,
+                    meter_model,
+                } => {
+                    if cli_provider.is_some() {
+                        return Err(ConfigError::Invalid("providers"));
+                    }
+                    cli_provider = Some(entry.id.as_str());
+                    if entry.credential.is_none() {
+                        return Err(ConfigError::Invalid("credential"));
+                    }
+                    for (field, path) in [
+                        ("claude_binary", binary),
+                        ("work_dir", work_dir),
+                        ("config_dir", config_dir),
+                        ("prompt_dir", prompt_dir),
+                    ] {
+                        if !path.is_absolute() {
+                            return Err(ConfigError::Invalid(field));
+                        }
+                    }
+                    if *binary_sha256 == [0; 32] {
+                        return Err(ConfigError::Invalid("claude_binary_sha256"));
+                    }
+                    if !is_trimmed_nonempty(instance) {
+                        return Err(ConfigError::Invalid("instance"));
+                    }
+                    if !is_credential_name(handle_secret_credential)
+                        || !credential_names.insert(handle_secret_credential.as_str())
+                    {
+                        return Err(ConfigError::Invalid("handle_secret_credential"));
+                    }
+                    if *deadline_ms == 0
+                        || *max_line_bytes == 0
+                        || *max_total_bytes < *max_line_bytes
+                        || *stderr_tail_bytes == 0
+                    {
+                        return Err(ConfigError::Invalid("child limits"));
+                    }
+                    if let Some(model) = meter_model
+                        && !is_valid_identity(model)
+                    {
+                        return Err(ConfigError::Invalid("meter_model"));
+                    }
+                }
+            }
+        }
+
+        if self.models.is_empty() {
+            return Err(ConfigError::Invalid("models"));
+        }
+        let mut model_ids = BTreeSet::new();
+        for model in &self.models {
+            if !is_valid_identity(&model.id) {
+                return Err(ConfigError::Invalid("model_id"));
+            }
+            if !model_ids.insert(model.id.as_str()) {
+                return Err(ConfigError::Invalid("models"));
+            }
+            if !provider_ids.contains(model.provider.as_str()) {
+                return Err(ConfigError::Invalid("model_provider"));
+            }
+            if !is_trimmed_nonempty(&model.upstream) {
+                return Err(ConfigError::Invalid("upstream"));
+            }
+            for effort in [
+                &model.efforts.low,
+                &model.efforts.medium,
+                &model.efforts.high,
+                &model.efforts.max,
+            ] {
+                if let Some(value) = effort
+                    && !is_trimmed_nonempty(value)
+                {
+                    return Err(ConfigError::Invalid("efforts"));
+                }
+            }
+            if let Some(value) = &model.unset_effort
+                && !is_trimmed_nonempty(value)
+            {
+                return Err(ConfigError::Invalid("unset_effort"));
+            }
+        }
+
         if self.callers.is_empty() {
             return Err(ConfigError::Invalid("callers"));
         }
@@ -238,23 +321,22 @@ impl ClaudeConnectorConfig {
             }
             let mut seen = BTreeSet::new();
             for model in &caller.allowed_models {
-                if !has_model_id_form(model) || !seen.insert(model.as_str()) {
+                if !model_ids.contains(model.as_str()) || !seen.insert(model.as_str()) {
                     return Err(ConfigError::Invalid("allowed_models"));
                 }
             }
         }
-        self.validate_leases()?;
+        self.validate_leases(cli_provider)?;
         Ok(listen)
     }
 
-    fn validate_leases(&self) -> Result<(), ConfigError> {
-        // A key has no plan and is never lent: no lease socket, no lease row, whatever else the
-        // document says. Callers use their own connection keys and need neither.
-        if self.auth == ClaudeAuth::ApiKey
-            && (self.lease_socket.is_some() || !self.lease_holders.is_empty())
-        {
-            return Err(ConfigError::Invalid("auth"));
-        }
+    fn cli_entry(&self) -> Option<&ProviderEntry> {
+        self.providers
+            .iter()
+            .find(|entry| matches!(entry.wire, ProviderWire::ClaudeCodeCli { .. }))
+    }
+
+    fn validate_leases(&self, cli_provider: Option<&str>) -> Result<(), ConfigError> {
         let Some(socket) = &self.lease_socket else {
             return if self.lease_holders.is_empty() {
                 Ok(())
@@ -268,6 +350,18 @@ impl ClaudeConnectorConfig {
         if self.lease_max_ms == 0 {
             return Err(ConfigError::Invalid("lease_max_ms"));
         }
+        let Some(cli_id) = cli_provider else {
+            return Err(ConfigError::Invalid("lease_socket"));
+        };
+        let has_cli_meter_target = self.cli_entry().is_some_and(|entry| match &entry.wire {
+            ProviderWire::ClaudeCodeCli { meter_model, .. } => {
+                meter_model.is_some() || self.models.iter().any(|model| model.provider == cli_id)
+            }
+            _ => false,
+        });
+        if !has_cli_meter_target {
+            return Err(ConfigError::Invalid("meter_model"));
+        }
         let mut users = BTreeSet::new();
         if self.lease_holders.is_empty()
             || !self.lease_holders.iter().all(|lease| {
@@ -276,7 +370,7 @@ impl ClaudeConnectorConfig {
                         .callers
                         .iter()
                         .any(|caller| caller.caller_runtime_id == lease.caller_id)
-                    && lease.provider == crate::config::PROVIDER
+                    && lease.provider == cli_id
                     && is_systemd_unit_name(&lease.unit)
                     && users.insert(lease.unix_user.as_str())
             })
@@ -284,33 +378,6 @@ impl ClaudeConnectorConfig {
             return Err(ConfigError::Invalid("lease_holders"));
         }
         Ok(())
-    }
-
-    fn backend_config(&self) -> ClaudeCodeConfig {
-        ClaudeCodeConfig {
-            claude_binary: self.claude_binary.clone(),
-            claude_binary_sha256: self.claude_binary_sha256,
-            work_dir: self.work_dir.clone(),
-            config_dir: self.config_dir.clone(),
-            prompt_dir: self.prompt_dir.clone(),
-            token_credential: self.token_credential.clone(),
-            handle_secret_credential: self.handle_secret_credential.clone(),
-            instance: self.instance.clone(),
-            limits: ClaudeCodeLimits {
-                deadline: Duration::from_millis(self.deadline_ms),
-                max_line_bytes: self.max_line_bytes,
-                max_total_bytes: self.max_total_bytes,
-                stderr_tail_bytes: self.stderr_tail_bytes,
-            },
-        }
-    }
-
-    fn messages_config(&self) -> MessagesConfig {
-        MessagesConfig {
-            key_credential: self.token_credential.clone(),
-            deadline: Duration::from_millis(self.deadline_ms),
-            max_response_bytes: self.max_total_bytes,
-        }
     }
 
     fn serve_limits(&self) -> ServeLimits {
@@ -321,6 +388,60 @@ impl ClaudeConnectorConfig {
             max_expiry_skew_ms: self.max_expiry_skew_ms,
         }
     }
+}
+
+fn backend_config_for(entry: &ProviderEntry) -> Option<ClaudeCodeConfig> {
+    let ProviderWire::ClaudeCodeCli {
+        binary,
+        binary_sha256,
+        work_dir,
+        config_dir,
+        prompt_dir,
+        handle_secret_credential,
+        instance,
+        deadline_ms,
+        max_line_bytes,
+        max_total_bytes,
+        stderr_tail_bytes,
+        ..
+    } = &entry.wire
+    else {
+        return None;
+    };
+    let token_credential = entry.credential.as_ref()?.clone();
+    Some(ClaudeCodeConfig {
+        claude_binary: binary.clone(),
+        claude_binary_sha256: *binary_sha256,
+        work_dir: work_dir.clone(),
+        config_dir: config_dir.clone(),
+        prompt_dir: prompt_dir.clone(),
+        token_credential,
+        handle_secret_credential: handle_secret_credential.clone(),
+        instance: instance.clone(),
+        limits: ClaudeCodeLimits {
+            deadline: Duration::from_millis(*deadline_ms),
+            max_line_bytes: *max_line_bytes,
+            max_total_bytes: *max_total_bytes,
+            stderr_tail_bytes: *stderr_tail_bytes,
+        },
+    })
+}
+
+#[cfg(unix)]
+fn messages_config_for(entry: &ProviderEntry) -> Option<MessagesConfig> {
+    let ProviderWire::AnthropicMessages {
+        deadline_ms,
+        max_response_bytes,
+        ..
+    } = &entry.wire
+    else {
+        return None;
+    };
+    Some(MessagesConfig {
+        key_credential: entry.credential.clone().unwrap_or_default(),
+        deadline: Duration::from_millis(*deadline_ms),
+        max_response_bytes: *max_response_bytes,
+    })
 }
 
 /// A systemd service unit name: `name.service` or `name@instance.service`.
@@ -352,35 +473,84 @@ fn is_trimmed_nonempty(text: &str) -> bool {
     !text.is_empty() && text.trim() == text
 }
 
-/// The loose shape of a model id, only to catch typos:
-/// `claude-<family>-<major>`, then an optional `-<minor>` and an optional
-/// `-YYYYMMDD`, the family lowercase letters. No shape can tell an alias from
-/// a canonical id, so the known list is `allowed_models` itself; an alias that slips in fails its first
-/// call, when the stream's `init.model` differs from the request.
-fn has_model_id_form(model: &str) -> bool {
-    let Some(rest) = model.strip_prefix(MODEL_PREFIX) else {
-        return false;
+fn is_valid_identity(text: &str) -> bool {
+    is_trimmed_nonempty(text) && text.len() <= MAX_IDENTITY_BYTES
+}
+
+/// Accepts `https://` URLs and loopback-IP `http://` URLs; rejects userinfo,
+/// query strings, fragments, whitespace, control characters, and trailing `/`.
+/// Returns `Ok(true)` when the host is a loopback `IpAddr`, `Ok(false)` otherwise.
+fn validate_base_url(url: &str) -> Result<bool, ConfigError> {
+    if url.is_empty()
+        || url.ends_with('/')
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+        || url.contains(['?', '#', '\\'])
+    {
+        return Err(ConfigError::Invalid("base_url"));
+    }
+    let (is_http, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (false, rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        (true, rest)
+    } else {
+        return Err(ConfigError::Invalid("base_url"));
     };
-    let digits = |part: &str, most: usize| {
-        (1..=most).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, Some(path)),
+        None => (rest, None),
     };
-    let date = |part: &str| part.len() == 8 && digits(part, 8);
-    let mut parts = rest.split('-');
-    let family = parts.next().unwrap_or("");
-    let tail: Vec<&str> = parts.collect();
-    let Some((major, after)) = tail.split_first() else {
-        return false;
+    if authority.is_empty() || authority.contains('@') {
+        return Err(ConfigError::Invalid("base_url"));
+    }
+    if let Some(path) = path
+        && (path.is_empty() || path.split('/').any(str::is_empty))
+    {
+        return Err(ConfigError::Invalid("base_url"));
+    }
+    let (host, port) = parse_authority(authority).ok_or(ConfigError::Invalid("base_url"))?;
+    if let Some(port) = port
+        && (port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || !port.parse::<u16>().is_ok_and(|p| p > 0))
+    {
+        return Err(ConfigError::Invalid("base_url"));
+    }
+    let is_loopback = host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if is_http && !is_loopback {
+        return Err(ConfigError::Invalid("base_url"));
+    }
+    Ok(is_loopback)
+}
+
+fn parse_authority(authority: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let (host, rest) = after_open.split_once(']')?;
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = if rest.is_empty() {
+            None
+        } else {
+            Some(rest.strip_prefix(':')?)
+        };
+        return Some((host, port));
+    }
+    if authority.contains(['[', ']']) {
+        return None;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
     };
-    let after_ok = match after {
-        [] => true,
-        [one] => digits(one, 2) || date(one),
-        [minor, last] => digits(minor, 2) && date(last),
-        _ => false,
-    };
-    !family.is_empty()
-        && family.bytes().all(|byte| byte.is_ascii_lowercase())
-        && digits(major, 2)
-        && after_ok
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return None;
+    }
+    Some((host, port))
 }
 
 /// One file name under `$CREDENTIALS_DIRECTORY`, never a path.
@@ -469,32 +639,88 @@ impl<W: std::io::Write + Send> StderrSink for LogSink<W> {
     }
 }
 
+struct MissingCredentialsDirectory;
+
+impl TokenSource for MissingCredentialsDirectory {
+    fn read(&self) -> Option<Zeroizing<String>> {
+        None
+    }
+
+    fn missing(&self) -> &'static str {
+        "credentials_directory"
+    }
+}
+
+fn token_source_in(
+    creds_dir: Option<&Path>,
+    name: &str,
+    field: &'static str,
+) -> Box<dyn TokenSource> {
+    match creds_dir {
+        Some(dir) => Box::new(CredentialTokenSource::in_directory(dir, name).for_field(field)),
+        None => Box::new(MissingCredentialsDirectory),
+    }
+}
+
+fn entry_readiness(entry: &ProviderEntry, creds_dir: Option<&Path>) -> Result<(), ConfigError> {
+    match &entry.wire {
+        ProviderWire::ClaudeCodeCli { .. } => {
+            let backend = backend_config_for(entry).ok_or_else(|| ConfigError::UnusableEntry {
+                id: entry.id.clone(),
+                field: "credential",
+            })?;
+            #[cfg(unix)]
+            check_prompt_dir(&backend.prompt_dir).map_err(|_| ConfigError::UnusableEntry {
+                id: entry.id.clone(),
+                field: "prompt_dir",
+            })?;
+            let tokens = token_source_in(creds_dir, &backend.token_credential, "credential");
+            let handle_secret = token_source_in(
+                creds_dir,
+                &backend.handle_secret_credential,
+                "handle_secret_credential",
+            );
+            readiness(&backend, tokens.as_ref(), handle_secret.as_ref()).map_err(|field| {
+                ConfigError::UnusableEntry {
+                    id: entry.id.clone(),
+                    field,
+                }
+            })
+        }
+        ProviderWire::AnthropicMessages { .. } => {
+            if let Some(credential) = &entry.credential {
+                let source = token_source_in(creds_dir, credential, "credential");
+                if source.read().is_none() {
+                    return Err(ConfigError::UnusableEntry {
+                        id: entry.id.clone(),
+                        field: source.missing(),
+                    });
+                }
+            }
+            Ok(())
+        }
+        ProviderWire::OpenAiChat { .. } => Err(ConfigError::Invalid("providers")),
+    }
+}
+
 /// Everything `serve` needs true before it binds, in one place so that
 /// `config check` passes exactly what `serve` will start: the prompt
-/// directory, the other directories, the credential, the pin, the connection
-/// key and the frame and connection bounds. Returns the admitted callers.
+/// directory, the other directories, every entry's credential, the pin, the
+/// connection key and the frame and connection bounds. Returns the admitted callers.
 fn readiness_of(config: &ClaudeConnectorConfig) -> Result<Vec<CallerAdmission>, ConfigError> {
+    let creds_dir = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+    readiness_of_in(config, creds_dir.as_deref())
+}
+
+fn readiness_of_in(
+    config: &ClaudeConnectorConfig,
+    creds_dir: Option<&Path>,
+) -> Result<Vec<CallerAdmission>, ConfigError> {
     config.validate()?;
     let admissions = load_admissions(&config.callers)?;
     config.serve_limits().validate(&admissions)?;
-    match config.auth {
-        // The CLI is never spawned on a key: its binary, directories and
-        // handle secret are not this backend's, only the key is.
-        ClaudeAuth::ApiKey => MessagesBackend::new(config.messages_config())
-            .ready()
-            .map_err(ConfigError::Unusable)?,
-        ClaudeAuth::OAuthToken => {
-            #[cfg(unix)]
-            check_prompt_dir(&config.prompt_dir)?;
-            let backend = config.backend_config();
-            readiness(
-                &backend,
-                &CredentialTokenSource::from_environment(backend.token_credential.clone()),
-                &CredentialTokenSource::from_environment(backend.handle_secret_credential.clone())
-                    .for_field("handle_secret_credential"),
-            )
-            .map_err(ConfigError::Unusable)?;
-        }
+    for entry in &config.providers {
+        entry_readiness(entry, creds_dir)?;
     }
     if config.lease_socket.is_some() {
         lease_holders_of(config)?;
@@ -556,9 +782,11 @@ fn start_leases(
         max_lease_ms: config.lease_max_ms,
         max_connections: config.max_connections,
     };
-    let tokens = Arc::new(CredentialTokenSource::from_environment(
-        config.token_credential.clone(),
-    ));
+    let cli_cred = config
+        .cli_entry()
+        .and_then(|entry| entry.credential.as_ref())
+        .ok_or(ConfigError::Unusable("providers"))?;
+    let tokens = Arc::new(CredentialTokenSource::from_environment(cli_cred.clone()));
     std::thread::Builder::new()
         .name("claude-lease-listener".to_string())
         .spawn(move || {
@@ -589,20 +817,14 @@ pub fn serve_config(path: &Path) -> Result<(), ConfigError> {
     serve_config_with(path, |_| ())
 }
 
-/// Maps every caller's allowed model to the provider tag selected by
-/// `config.auth`. Cut 2 replaces this with the v3 `providers` and `models` tables.
+/// Maps every configured model to its configured provider entry id.
 #[cfg(any(unix, test))]
 fn routes_for(config: &ClaudeConnectorConfig) -> Result<ProviderRoutes, ConfigError> {
-    let provider = match config.auth {
-        ClaudeAuth::OAuthToken => crate::config::PROVIDER,
-        ClaudeAuth::ApiKey => crate::messages::PROVIDER,
-    };
     ProviderRoutes::new(
         config
-            .callers
+            .models
             .iter()
-            .flat_map(|caller| caller.allowed_models.iter())
-            .map(|model| (model.clone(), provider.to_string())),
+            .map(|model| (model.id.clone(), model.provider.clone())),
     )
     .map_err(|error| ConfigError::from(ServeError::Service(error)))
 }
@@ -618,17 +840,27 @@ fn serve_config_with(
     let admissions = readiness_of(&config)?;
     let listen = config.validate()?;
     let routes = routes_for(&config)?;
-    // The CLI backend on a subscription token, the Messages backend on a key.
-    let claude = (config.auth == ClaudeAuth::OAuthToken).then(|| {
-        Arc::new(ClaudeCodeBackend::new(
-            config.backend_config(),
-            Box::new(LogSink(std::sync::Mutex::new(std::io::stderr()))),
-        ))
-    });
-    let backend: Arc<dyn ProviderBackend> = match &claude {
-        Some(claude) => claude.clone(),
-        None => Arc::new(MessagesBackend::new(config.messages_config())),
+    let [entry] = config.providers.as_slice() else {
+        return Err(ConfigError::Unusable("providers"));
     };
+    let (claude, backend): (Option<Arc<ClaudeCodeBackend>>, Arc<dyn ProviderBackend>) =
+        match &entry.wire {
+            ProviderWire::ClaudeCodeCli { .. } if entry.id == crate::config::PROVIDER => {
+                let claude = Arc::new(ClaudeCodeBackend::new(
+                    backend_config_for(entry).ok_or(ConfigError::Unusable("providers"))?,
+                    Box::new(LogSink(std::sync::Mutex::new(std::io::stderr()))),
+                ));
+                let backend: Arc<dyn ProviderBackend> = claude.clone();
+                (Some(claude), backend)
+            }
+            ProviderWire::AnthropicMessages { .. } if entry.id == crate::messages::PROVIDER => {
+                let messages = Arc::new(MessagesBackend::new(
+                    messages_config_for(entry).ok_or(ConfigError::Unusable("providers"))?,
+                ));
+                (None, messages)
+            }
+            _ => return Err(ConfigError::Unusable("providers")),
+        };
     let listener = TcpListener::bind(listen).map_err(|_| ConfigError::Listen)?;
     let service = Arc::new(Mutex::new(
         TransportService::open(
@@ -665,6 +897,25 @@ mod tests {
     use sha2::Digest;
 
     use super::*;
+    use crate::{EffortMap, ForcedToolChoice, OutputSchemaSupport};
+
+    fn test_model(id: &str, provider: &str) -> ModelRow {
+        ModelRow {
+            id: id.to_string(),
+            provider: provider.to_string(),
+            upstream: id.to_string(),
+            efforts: EffortMap {
+                low: Some("low".to_string()),
+                medium: Some("medium".to_string()),
+                high: Some("high".to_string()),
+                max: Some("max".to_string()),
+            },
+            unset_effort: None,
+            forced_tool_choice: ForcedToolChoice::Never,
+            output_schema: OutputSchemaSupport::Native,
+            strict_tools: false,
+        }
+    }
 
     /// A log that a test can read back.
     #[derive(Clone, Default)]
@@ -712,23 +963,29 @@ mod tests {
         let config = ClaudeConnectorConfig {
             listen: "127.0.0.1:0".to_string(),
             replay_store: at("replay.cc"),
-            claude_binary: at("claude"),
-            claude_binary_sha256: sha2::Sha256::digest(script.as_bytes()).into(),
-            work_dir: at("work"),
-            config_dir: at("home"),
-            prompt_dir: at("prompts"),
-            instance: "persona-a".to_string(),
-            token_credential: "claude-token".to_string(),
-            handle_secret_credential: "claude-handle-secret".to_string(),
-            auth: ClaudeAuth::OAuthToken,
-            deadline_ms: 600_000,
-            max_line_bytes: 4 << 20,
-            max_total_bytes: 64 << 20,
-            stderr_tail_bytes: 8192,
             max_frame_bytes: 2 << 20,
             max_connections: 8,
             socket_timeout_ms: 10_000,
             max_expiry_skew_ms: 300_000,
+            providers: vec![ProviderEntry {
+                id: crate::config::PROVIDER.to_string(),
+                credential: Some("claude-token".to_string()),
+                wire: ProviderWire::ClaudeCodeCli {
+                    binary: at("claude"),
+                    binary_sha256: sha2::Sha256::digest(script.as_bytes()).into(),
+                    work_dir: at("work"),
+                    config_dir: at("home"),
+                    prompt_dir: at("prompts"),
+                    handle_secret_credential: "claude-handle-secret".to_string(),
+                    instance: "persona-a".to_string(),
+                    deadline_ms: 600_000,
+                    max_line_bytes: 4 << 20,
+                    max_total_bytes: 64 << 20,
+                    stderr_tail_bytes: 8192,
+                    meter_model: None,
+                },
+            }],
+            models: vec![test_model("claude-haiku-5-5", crate::config::PROVIDER)],
             callers: vec![CallerConfig {
                 caller_runtime_id: "persona-a-caller".to_string(),
                 connection_key_file: at("caller.key"),
@@ -876,53 +1133,169 @@ mod tests {
             max_payload_bytes: MIN_PAYLOAD_BYTES,
             max_output_tokens: 4_096,
         };
-        let mut config = ClaudeConnectorConfig {
+        let config = ClaudeConnectorConfig {
             listen: "127.0.0.1:0".to_string(),
             replay_store: PathBuf::from("/tmp/replay.cc"),
-            claude_binary: PathBuf::from("/tmp/claude"),
-            claude_binary_sha256: [1; 32],
-            work_dir: PathBuf::from("/tmp/work"),
-            config_dir: PathBuf::from("/tmp/home"),
-            prompt_dir: PathBuf::from("/tmp/prompts"),
-            instance: "persona-a".to_string(),
-            token_credential: "claude-token".to_string(),
-            handle_secret_credential: "claude-handle-secret".to_string(),
-            auth: ClaudeAuth::OAuthToken,
-            deadline_ms: 600_000,
-            max_line_bytes: 4 << 20,
-            max_total_bytes: 64 << 20,
-            stderr_tail_bytes: 8_192,
             max_frame_bytes: 2 << 20,
             max_connections: 8,
             socket_timeout_ms: 10_000,
             max_expiry_skew_ms: 300_000,
+            providers: vec![
+                ProviderEntry {
+                    id: "anthropic-primary".to_string(),
+                    credential: Some("anthropic-key".to_string()),
+                    wire: ProviderWire::AnthropicMessages {
+                        base_url: "https://api.anthropic.com".to_string(),
+                        deadline_ms: 600_000,
+                        max_response_bytes: 64 << 20,
+                    },
+                },
+                ProviderEntry {
+                    id: "local-stub".to_string(),
+                    credential: None,
+                    wire: ProviderWire::AnthropicMessages {
+                        base_url: "http://127.0.0.1:9000".to_string(),
+                        deadline_ms: 60_000,
+                        max_response_bytes: 16 << 20,
+                    },
+                },
+            ],
+            models: vec![
+                test_model("claude-haiku-5-5", "anthropic-primary"),
+                test_model("claude-sonnet-5-5", "anthropic-primary"),
+                test_model("custom-model", "local-stub"),
+            ],
             callers: vec![
-                caller_with("caller-a", &["claude-haiku-5-5", "claude-sonnet-5-5"]),
-                caller_with("caller-b", &["claude-sonnet-5-5", "claude-opus-5-1"]),
+                caller_with("caller-a", &["claude-haiku-5-5", "custom-model"]),
+                caller_with("caller-b", &["claude-sonnet-5-5"]),
             ],
             lease_socket: None,
             lease_holders: Vec::new(),
             lease_max_ms: 3_600_000,
         };
 
-        let oauth_routes = routes_for(&config).unwrap();
-        for model in ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-1"] {
-            assert_eq!(
-                oauth_routes.provider_for(model),
-                Some(crate::config::PROVIDER)
-            );
-        }
-        assert_eq!(oauth_routes.provider_for("unlisted-model"), None);
+        let routes = routes_for(&config).unwrap();
+        assert_eq!(
+            routes.provider_for("claude-haiku-5-5"),
+            Some("anthropic-primary")
+        );
+        assert_eq!(
+            routes.provider_for("claude-sonnet-5-5"),
+            Some("anthropic-primary")
+        );
+        assert_eq!(routes.provider_for("custom-model"), Some("local-stub"));
+        assert_eq!(routes.provider_for("unlisted-model"), None);
+    }
 
-        config.auth = ClaudeAuth::ApiKey;
-        let api_routes = routes_for(&config).unwrap();
-        for model in ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-1"] {
-            assert_eq!(
-                api_routes.provider_for(model),
-                Some(crate::messages::PROVIDER)
-            );
+    #[test]
+    fn readiness_of_in_checks_every_entry_and_names_failing_id_without_leaking_secret() {
+        const SECRET_A: &str = "canary-secret-alpha-91c2";
+        const SECRET_B: &str = "canary-secret-beta-47f0";
+        const CRED_A: &str = "canary-cred-a";
+        const CRED_B: &str = "canary-cred-b";
+
+        let dir =
+            std::env::temp_dir().join(format!("claude-connector-ready-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let creds = dir.join("creds");
+        std::fs::create_dir_all(&creds).unwrap();
+        let key_file = dir.join("caller.key");
+        std::fs::write(&key_file, "k".repeat(48)).unwrap();
+        std::fs::write(creds.join(CRED_A), SECRET_A).unwrap();
+        std::fs::write(creds.join(CRED_B), SECRET_B).unwrap();
+
+        let config = ClaudeConnectorConfig {
+            listen: "127.0.0.1:0".to_string(),
+            replay_store: dir.join("replay.cc"),
+            max_frame_bytes: 2 << 20,
+            max_connections: 8,
+            socket_timeout_ms: 10_000,
+            max_expiry_skew_ms: 300_000,
+            providers: vec![
+                ProviderEntry {
+                    id: "provider-one".to_string(),
+                    credential: Some(CRED_A.to_string()),
+                    wire: ProviderWire::AnthropicMessages {
+                        base_url: "https://one.example.test".to_string(),
+                        deadline_ms: 60_000,
+                        max_response_bytes: 16 << 20,
+                    },
+                },
+                ProviderEntry {
+                    id: "provider-two".to_string(),
+                    credential: Some(CRED_B.to_string()),
+                    wire: ProviderWire::AnthropicMessages {
+                        base_url: "https://two.example.test".to_string(),
+                        deadline_ms: 60_000,
+                        max_response_bytes: 16 << 20,
+                    },
+                },
+                ProviderEntry {
+                    id: "loopback-keyless".to_string(),
+                    credential: None,
+                    wire: ProviderWire::AnthropicMessages {
+                        base_url: "http://127.0.0.1:8080".to_string(),
+                        deadline_ms: 60_000,
+                        max_response_bytes: 16 << 20,
+                    },
+                },
+            ],
+            models: vec![
+                test_model("model-one", "provider-one"),
+                test_model("model-two", "provider-two"),
+                test_model("model-local", "loopback-keyless"),
+            ],
+            callers: vec![CallerConfig {
+                caller_runtime_id: "caller-a".to_string(),
+                connection_key_file: key_file,
+                connection_key_epoch: 1,
+                allowed_models: vec!["model-one".to_string(), "model-two".to_string()],
+                max_concurrent_requests: 2,
+                max_payload_bytes: MIN_PAYLOAD_BYTES,
+                max_output_tokens: 4_096,
+            }],
+            lease_socket: None,
+            lease_holders: Vec::new(),
+            lease_max_ms: 3_600_000,
+        };
+
+        assert!(readiness_of_in(&config, Some(&creds)).is_ok());
+
+        // Missing credentials directory names the first entry needing one.
+        let no_dir = readiness_of_in(&config, None).unwrap_err();
+        assert!(matches!(
+            no_dir,
+            ConfigError::UnusableEntry { ref id, field: "credentials_directory" }
+                if id == "provider-one"
+        ));
+
+        // Empty credential on the second entry fails naming `provider-two` and never leaks secrets.
+        std::fs::write(creds.join(CRED_B), "").unwrap();
+        let empty = readiness_of_in(&config, Some(&creds)).unwrap_err();
+        let rendered = format!("{empty} {empty:?}");
+        assert!(
+            matches!(
+                empty,
+                ConfigError::UnusableEntry { ref id, field: "credential" }
+                    if id == "provider-two"
+            ),
+            "{rendered}"
+        );
+        assert!(rendered.contains("provider-two"), "{rendered}");
+        for secret in [SECRET_A, SECRET_B, CRED_A, CRED_B] {
+            assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
         }
-        assert_eq!(api_routes.provider_for("unlisted-model"), None);
+
+        // Missing credential file on the second entry also fails naming `provider-two`.
+        std::fs::remove_file(creds.join(CRED_B)).unwrap();
+        let missing = readiness_of_in(&config, Some(&creds)).unwrap_err();
+        assert!(matches!(
+            missing,
+            ConfigError::UnusableEntry { ref id, field: "credential" }
+                if id == "provider-two"
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

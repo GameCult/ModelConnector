@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
+
+use model_connector::ReasoningEffort;
 use serde::{Deserialize, Serialize};
 
 /// The provider tag the kit puts on every receipt and on the reasoning state
@@ -7,19 +9,96 @@ use serde::{Deserialize, Serialize};
 /// kit treats each backend's state as foreign to the other.
 pub(crate) const PROVIDER: &str = "claude-code";
 
-/// Which credential the connector authenticates with. One choice for the whole
-/// connector, held in the systemd credential the config document's
-/// `token_credential` names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ClaudeAuth {
-    /// The subscription's OAuth token, given to the `claude` CLI child by
-    /// [`ClaudeCodeBackend`](crate::ClaudeCodeBackend). The plan's usage is
-    /// metered.
-    OAuthToken,
-    /// An Anthropic API key, used by [`MessagesBackend`](crate::MessagesBackend)
-    /// over HTTP; the CLI is never spawned. Nothing is metered: a key has no
-    /// subscription plan.
-    ApiKey,
+/// One configured provider entry in the connector's v3 config document.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderEntry {
+    /// Provider tag written on receipts and reasoning state items.
+    pub id: String,
+    /// Systemd credential name under `$CREDENTIALS_DIRECTORY`; `None` only for
+    /// a loopback HTTP `base_url`.
+    pub credential: Option<String>,
+    pub wire: ProviderWire,
+}
+
+/// Wire protocol and per-provider backend parameters for a [`ProviderEntry`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProviderWire {
+    AnthropicMessages {
+        base_url: String,
+        deadline_ms: u64,
+        max_response_bytes: usize,
+    },
+    OpenAiChat {
+        base_url: String,
+        strict_unsupported: Vec<String>,
+        deadline_ms: u64,
+        max_response_bytes: usize,
+    },
+    ClaudeCodeCli {
+        binary: PathBuf,
+        binary_sha256: [u8; 32],
+        work_dir: PathBuf,
+        config_dir: PathBuf,
+        prompt_dir: PathBuf,
+        handle_secret_credential: String,
+        instance: String,
+        deadline_ms: u64,
+        max_line_bytes: usize,
+        max_total_bytes: usize,
+        stderr_tail_bytes: usize,
+        meter_model: Option<String>,
+    },
+}
+
+/// One caller-facing model routed to a [`ProviderEntry`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRow {
+    /// Caller-facing model id named in `ProviderRequest.model` and `allowed_models`.
+    pub id: String,
+    /// Id of the [`ProviderEntry`] that serves this model.
+    pub provider: String,
+    /// Provider-side model name sent on the wire.
+    pub upstream: String,
+    pub efforts: EffortMap,
+    pub unset_effort: Option<String>,
+    pub forced_tool_choice: ForcedToolChoice,
+    pub output_schema: OutputSchemaSupport,
+    pub strict_tools: bool,
+}
+
+/// Maps each contract [`ReasoningEffort`] to the provider's wire value.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffortMap {
+    pub low: Option<String>,
+    pub medium: Option<String>,
+    pub high: Option<String>,
+    pub max: Option<String>,
+}
+
+impl EffortMap {
+    pub fn get(&self, effort: ReasoningEffort) -> Option<&str> {
+        match effort {
+            ReasoningEffort::Low => self.low.as_deref(),
+            ReasoningEffort::Medium => self.medium.as_deref(),
+            ReasoningEffort::High => self.high.as_deref(),
+            ReasoningEffort::Max => self.max.as_deref(),
+        }
+    }
+}
+
+/// Whether the model accepts `ToolChoice::Required` (`tool_choice: any` / `required`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForcedToolChoice {
+    Always,
+    WithoutThinking,
+    Never,
+}
+
+/// Whether the model natively enforces a request's output JSON schema.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OutputSchemaSupport {
+    Native,
+    None,
 }
 
 /// What the connector's binary hands the backend. Every path is absolute.
