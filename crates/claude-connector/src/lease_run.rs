@@ -240,6 +240,17 @@ mod tests {
     }
 
     #[test]
+    fn zero_ttl_is_rejected_before_connecting() {
+        let args = LeaseRunArgs {
+            socket: PathBuf::from("/nonexistent/lease.sock"),
+            ttl: Duration::ZERO,
+            program: "/bin/true".to_string(),
+            args: vec![],
+        };
+        assert!(matches!(lease_run(&args), Err(LeaseRunError::Ttl)));
+    }
+
+    #[test]
     fn recv_rejects_zero_over_bound_truncated_and_trailing_frames() {
         assert!(matches!(roundtrip_bytes(&[]), Err(LeaseRunError::Frame)));
         assert!(matches!(
@@ -266,6 +277,55 @@ mod tests {
         let (read, fds) = roundtrip_bytes(&valid).unwrap();
         assert_eq!(read, valid);
         assert!(fds.is_empty());
+
+        // Exact MAX_LEASE_FRAME_BYTES body must be accepted.
+        let probe = encode_frame(&LeaseMessage::ClaudeLeaseRefusal(LeaseRefused {
+            kind: LeaseRefusalKind::Busy,
+            detail: "x".repeat(300),
+        }));
+        let overhead = probe.len() - 4 - 300;
+        let max_frame = encode_frame(&LeaseMessage::ClaudeLeaseRefusal(LeaseRefused {
+            kind: LeaseRefusalKind::Busy,
+            detail: "x".repeat(MAX_LEASE_FRAME_BYTES - overhead),
+        }));
+        assert_eq!(max_frame.len(), 4 + MAX_LEASE_FRAME_BYTES);
+        let (read_max, _) = roundtrip_bytes(&max_frame).unwrap();
+        assert_eq!(read_max, max_frame);
+    }
+
+    #[test]
+    fn recv_handles_chunked_header_and_body_and_catches_chunked_trailing() {
+        let valid = encode_frame(&LeaseMessage::ClaudeLeaseRefusal(LeaseRefused {
+            kind: LeaseRefusalKind::Busy,
+            detail: "chunked-frame-payload".to_string(),
+        }));
+        let (rx, mut tx) = UnixStream::pair().unwrap();
+        let expected = valid.clone();
+        let writer = std::thread::spawn(move || {
+            tx.write_all(&expected[..2]).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            tx.write_all(&expected[2..expected.len() - 1]).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            tx.write_all(&expected[expected.len() - 1..]).unwrap();
+        });
+        let (read, fds) = recv_frame_with_fds(&rx).unwrap();
+        assert_eq!(read, valid);
+        assert!(fds.is_empty());
+        writer.join().unwrap();
+
+        let (rx2, mut tx2) = UnixStream::pair().unwrap();
+        let mut with_trailing = valid.clone();
+        with_trailing.push(0xaa);
+        let writer2 = std::thread::spawn(move || {
+            tx2.write_all(&with_trailing[..2]).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            tx2.write_all(&with_trailing[2..]).unwrap();
+        });
+        assert!(matches!(
+            recv_frame_with_fds(&rx2),
+            Err(LeaseRunError::Frame)
+        ));
+        writer2.join().unwrap();
     }
 
     #[test]

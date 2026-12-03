@@ -123,7 +123,9 @@ mod tests {
     use crate::readout::PlanQuota;
 
     const CALLER: &str = "eureka";
+    const CALLER_TWO: &str = "caller-two";
     const KEY: &str = "lease-distinct-test-key";
+    const KEY_TWO: &str = "lease-distinct-test-key-two";
     const NOW: u64 = 7_200_500;
 
     fn open(store: &TestStore) -> TransportService {
@@ -133,6 +135,16 @@ mod tests {
             [
                 CallerAdmission::new(CALLER, KEY, 1, ["gpt-5.4".to_string()], 1, 65_536, 32_768)
                     .unwrap(),
+                CallerAdmission::new(
+                    CALLER_TWO,
+                    KEY_TWO,
+                    1,
+                    ["gpt-5.4".to_string()],
+                    1,
+                    65_536,
+                    32_768,
+                )
+                .unwrap(),
             ],
             5_000,
         )
@@ -200,6 +212,19 @@ mod tests {
             lease(&mut service, "run-1"),
             LeaseAdmission::Refused(LeaseRefusal::Busy)
         );
+        // Distinct callers hold independent PerCaller leases.
+        granted(
+            service
+                .begin_lease(
+                    CALLER_TWO,
+                    LeaseScope::PerCaller,
+                    "run-other",
+                    NOW + 60_000,
+                    NOW,
+                    &none(),
+                )
+                .unwrap(),
+        );
     }
 
     #[test]
@@ -225,7 +250,14 @@ mod tests {
         let mut service = open(&store);
         granted(
             service
-                .begin_lease(CALLER, LeaseScope::PerCaller, "run-1", NOW + 10, NOW, &none())
+                .begin_lease(
+                    CALLER,
+                    LeaseScope::PerCaller,
+                    "run-1",
+                    NOW + 10,
+                    NOW,
+                    &none(),
+                )
                 .unwrap(),
         );
         assert_eq!(
@@ -356,7 +388,12 @@ mod tests {
         let store = TestStore::new();
         let mut service = open(&store);
         let full = window(999, "allowed", NOW + 5_000);
-        granted(lease_in(&mut service, LeaseScope::PerCaller, "run-1", &full));
+        granted(lease_in(
+            &mut service,
+            LeaseScope::PerCaller,
+            "run-1",
+            &full,
+        ));
         let warned = window(1_000, "allowed_warning", NOW + 5_000);
         granted(lease_in(
             &mut service,

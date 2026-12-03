@@ -173,6 +173,10 @@ exit 42
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while !started_flag.exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            let _ = UnixStream::connect(&socket);
+            panic!("leased child exited early before starting: {status:?}");
+        }
         assert!(Instant::now() < deadline, "leased child never started");
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -203,9 +207,14 @@ fn refused_busy_and_unknown_caller_do_not_spawn() {
         let socket = scratch.path("lease.sock");
         let spawned_marker = scratch.path("should-not-exist");
         let listener = UnixListener::bind(&socket).unwrap();
+        let handled = Arc::new(AtomicBool::new(false));
+        let handled_lender = handled.clone();
 
         let lender = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            if handled_lender.load(Ordering::Acquire) {
+                return;
+            }
             let req = read_request_frame(&mut stream);
             assert!(matches!(req, LeaseMessage::ClaudeLeaseRequest(_)));
             let frame = encode_frame(&LeaseMessage::ClaudeLeaseRefusal(LeaseRefused {
@@ -213,6 +222,7 @@ fn refused_busy_and_unknown_caller_do_not_spawn() {
                 detail: CANARY_DETAIL.to_string(),
             }));
             stream.write_all(&frame).unwrap();
+            handled_lender.store(true, Ordering::Release);
         });
 
         let output = Command::new(env!("CARGO_BIN_EXE_claude-connector"))
@@ -229,6 +239,10 @@ fn refused_busy_and_unknown_caller_do_not_spawn() {
             .output()
             .unwrap();
 
+        if !handled.load(Ordering::Acquire) {
+            handled.store(true, Ordering::Release);
+            let _ = UnixStream::connect(&socket);
+        }
         lender.join().unwrap();
         assert!(!output.status.success(), "{kind:?}: {output:?}");
         assert!(
@@ -237,5 +251,66 @@ fn refused_busy_and_unknown_caller_do_not_spawn() {
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!stderr.contains(CANARY_DETAIL), "{kind:?}: {stderr}");
+    }
+}
+
+#[test]
+fn signal_exit_maps_to_128_plus_signal_and_bad_cli_args_fail() {
+    let scratch = Scratch::new();
+    let socket = scratch.path("lease.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let lender = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let req = read_request_frame(&mut stream);
+        assert!(matches!(req, LeaseMessage::ClaudeLeaseRequest(_)));
+        let (read_end, mut write_end) = std::io::pipe().unwrap();
+        write_end.write_all(b"sk-signal-test").unwrap();
+        drop(write_end);
+        let frame = encode_frame(&LeaseMessage::ClaudeLeaseGrant(LeaseGranted {
+            lease_id: "lease:signal".to_string(),
+            plan_quota: vec![],
+        }));
+        send_with_fd(&stream, &frame, read_end.as_raw_fd()).unwrap();
+        drop(read_end);
+        let mut buf = [0_u8; 16];
+        while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_claude-connector"))
+        .args([
+            "lease",
+            "run",
+            "--socket",
+            socket.to_str().unwrap(),
+            "--",
+            "/bin/sh",
+            "-c",
+            "kill -KILL $$",
+        ])
+        .output()
+        .unwrap();
+    lender.join().unwrap();
+    assert_eq!(output.status.code(), Some(128 + 9), "{output:?}");
+
+    let sock = socket.to_str().unwrap();
+    for bad in [
+        vec!["lease", "run", "--socket", sock],
+        vec!["lease", "run", "--socket", sock, "--"],
+        vec![
+            "lease",
+            "run",
+            "--socket",
+            sock,
+            "--ttl-secs",
+            "0",
+            "--",
+            "/bin/true",
+        ],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_claude-connector"))
+            .args(&bad)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{bad:?}: {out:?}");
     }
 }

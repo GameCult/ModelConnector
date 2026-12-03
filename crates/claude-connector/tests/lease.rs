@@ -757,10 +757,7 @@ fn per_caller_and_per_invocation_busy_rules() {
     });
     let first = ask(&per_caller, 60_000);
     assert!(granted_ok(&first));
-    assert_eq!(
-        granted(&first).lease_id,
-        format!("lease:{}", invocation(1))
-    );
+    assert_eq!(granted(&first).lease_id, format!("lease:{}", invocation(1)));
     per_caller.enter(2);
     assert_eq!(
         refusal_of(&ask(&per_caller, 60_000)),
