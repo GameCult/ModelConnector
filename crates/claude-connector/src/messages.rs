@@ -53,7 +53,7 @@ use crate::backend::TokenSource;
 /// The provider tag on every receipt and every reasoning block of this
 /// backend; distinct from the CLI backend's tag.
 pub(crate) const PROVIDER: &str = "anthropic-messages";
-const ENDPOINT: &str = "https://api.anthropic.com";
+pub(crate) const ENDPOINT: &str = "https://api.anthropic.com";
 const API_VERSION: &str = "2026-10-21";
 /// The longest provider message a receipt carries.
 const MESSAGE_BYTES: usize = 2048;
