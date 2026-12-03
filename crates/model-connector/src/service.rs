@@ -2550,9 +2550,8 @@ mod tests {
             panic!("first invocation must execute");
         };
         assert_eq!(claim.call().receipt.provider, "p");
-        let recorded = service
-            .complete(*claim, text_result(claim.call(), "done"), FRAME)
-            .unwrap();
+        let result = text_result(claim.call(), "done");
+        let recorded = service.complete(*claim, result, FRAME).unwrap();
         drop(service);
 
         let routes_without_a =
@@ -2619,9 +2618,8 @@ mod tests {
         else {
             panic!("first invocation with p state on p-routed model-a must execute");
         };
-        let recorded = service
-            .complete(*claim, text_result(claim.call(), "done"), FRAME)
-            .unwrap();
+        let result = text_result(claim.call(), "done");
+        let recorded = service.complete(*claim, result, FRAME).unwrap();
         drop(service);
 
         let switched_routes = ProviderRoutes::new([
