@@ -28,12 +28,12 @@ use crate::lease::{LeaseHolder, LeaseLimits, serve_leases, user_uid};
 use crate::meter;
 #[cfg(target_os = "linux")]
 use crate::unit::SystemdUnits;
-#[cfg(unix)]
-use crate::{MessagesBackend, MessagesConfig};
 use crate::{
     ClaudeCodeBackend, ClaudeCodeConfig, ClaudeCodeLimits, CredentialTokenSource, ModelRow,
     ProviderEntry, ProviderWire, StderrSink, TokenSource,
 };
+#[cfg(unix)]
+use crate::{MessagesBackend, MessagesConfig};
 
 const CONFIG_KEY: &str = "runtime";
 
@@ -874,9 +874,10 @@ fn serve_config_with(
     // The meter is running before the first lease can ask, so that lease can
     // wait for its first read. An API key has no subscription plan to read:
     // no meter runs, the cell stays empty, and no lease waits for it.
-    let quota = claude
-        .as_ref()
-        .map_or_else(|| Arc::new(crate::QuotaCell::new()), |claude| claude.quota());
+    let quota = claude.as_ref().map_or_else(
+        || Arc::new(crate::QuotaCell::new()),
+        |claude| claude.quota(),
+    );
     if let Some(claude) = &claude {
         meter::start(quota.clone(), Box::new(claude.clone()))
             .map_err(|_| ConfigError::Serving("meter"))?;
@@ -1032,7 +1033,10 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(!served.is_finished(), "serve returned after starting the meter");
+        assert!(
+            !served.is_finished(),
+            "serve returned after starting the meter"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

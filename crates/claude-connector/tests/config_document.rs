@@ -364,9 +364,10 @@ fn v3_validation_refuses_invalid_providers_models_and_urls() {
     assert_eq!(refused(&oversized_provider), "provider_id");
 
     let mut oversized_model = valid();
-    oversized_model
-        .models
-        .push(model_row(&"m".repeat(MAX_IDENTITY_BYTES + 1), "claude-code"));
+    oversized_model.models.push(model_row(
+        &"m".repeat(MAX_IDENTITY_BYTES + 1),
+        "claude-code",
+    ));
     assert_eq!(refused(&oversized_model), "model_id");
 
     // Empty providers, empty models, duplicate ids, untrimmed upstream/efforts refused.
@@ -456,9 +457,11 @@ fn a_lease_holder_names_a_configured_caller_and_valid_unit_and_provider() {
 
     // Lease with CLI provider lacking both meter_model and any CLI ModelRow is refused.
     let mut no_cli_model = valid();
-    no_cli_model
-        .providers
-        .push(http_provider("remote", "https://api.example.com", Some("k")));
+    no_cli_model.providers.push(http_provider(
+        "remote",
+        "https://api.example.com",
+        Some("k"),
+    ));
     no_cli_model.models = vec![model_row(HAIKU, "remote"), model_row(OPUS, "remote")];
     assert_eq!(refused(&no_cli_model), "meter_model");
 }
@@ -1008,7 +1011,9 @@ fn serve_and_check_refuse_a_lease_without_cli_provider() {
     {
         // Written around write_config, which would refuse it.
         let mut cache = CultCache::new();
-        cache.register_entry_type::<ClaudeConnectorConfig>().unwrap();
+        cache
+            .register_entry_type::<ClaudeConnectorConfig>()
+            .unwrap();
         cache
             .add_generic_backing_store(SingleFileMessagePackBackingStore::new(&path))
             .unwrap();
