@@ -1,8 +1,9 @@
 # Multi-provider connector: cut map
 
 Imagination pass `multi-provider-map`, 2026-12-03, against ModelConnector main `898779f`.
-Revision 2, 2026-12-03: Q1 and Q4 are ruled, the subscription route becomes a provider entry,
-an inventory and slimming cut is added, and Q8 is new. This is a map, not an adopted plan.
+Revision 3, 2026-12-03: Q1, Q4 and Q8 are ruled. The subscription route is a provider entry,
+and its credential lease is a general connector feature. Cut 0 now generalizes the lease
+instead of deleting it. This is a map, not an adopted plan.
 The forks in "Open questions" are open until ruled.
 
 ## Directions in force
@@ -29,8 +30,16 @@ The forks in "Open questions" are open until ruled.
 - Operator, relayed by the coordinator on 2026-12-03, rules Q1: "don't remove the sub route,
   it's a useful thing for the connector to be able to do. Remember, again, we're not just
   building for our immediate needs. That being said 5800 lines is a bit much for that". The
-  subscription CLI route stays as an ordinary provider entry, slimmed to what a stranger
-  deploying it with their own subscription needs (Cut 0, Q8).
+  subscription CLI route stays as an ordinary provider entry.
+- Operator, relayed by the coordinator on 2026-12-03, rules Q8 across two exchanges: "Sorry,
+  what? The Self *is* a tool-using Claude Code session, isn't it? And so are the Eureka
+  sub-agents it spawns?"; "I dunno, it actually seems more legit to just let the Claude session
+  use its own tools, rather than using the subscription as a model within our harness"; "Leave
+  the tools-off functionality, it's still a legitimate use case and it's up to the user to be
+  responsible". Both subscription capabilities stay as general connector features: the
+  tools-off model route (the `ClaudeCodeCli` entry), and the agentic session, meaning a real
+  Claude Code session running its own tools on a lent token (the lease), with the plan meter
+  covering that session's use. Cut 0 strips what ties the lease to our own topology.
 - Operator, relayed by the coordinator on 2026-12-03, rules Q4: "on spending, provider's own
   limit is fine. We want connector usage to be visible, but it's up to the caller to monitor
   quota." The provider's own limit is the only governor. Each call's cost is computed from the
@@ -151,12 +160,15 @@ The forks in "Open questions" are open until ruled.
   - The auth switch, the `claude-` id shape and the forced-tool-choice family list are deleted
     and become table data.
 - **Cut line.** In every case: `ClaudeAuth`, `MODEL_PREFIX`, `has_model_id_form`,
-  `rejects_forced_tool_choice`, the `ENDPOINT` const and `ProviderBackend::provider()`. If Q8
-  rules leases and the meter out: about 3,700 lines of the subscription route (Cut 0 inventory).
+  `rejects_forced_tool_choice`, the `ENDPOINT` const and `ProviderBackend::provider()`. In the
+  lease: the `mind-self@`/`mind-persona@` unit construction, `LeaseTurn`'s Self/Persona
+  vocabulary and the `unit_instance` field (Cut 0).
 - **Subtraction budget.** New code: `openai_chat.rs` at about the size of `messages.rs` (650
-  lines), and Cut 5's price rows and spend totals. Against it: two code tables, the auth switch,
-  the lease and meter groups if Q8 rules them out, and Ghostlight's `local_inference.rs` (2,270
-  lines with tests) with its prefix router. Across the two repos the change is net subtractive.
+  lines), Cut 5's price rows and spend totals, and Cut 0's small lease launcher verb. Against it:
+  two code tables, the auth switch, the lease's topology naming, and Ghostlight's
+  `local_inference.rs` (2,270 lines with tests) with its prefix router. Across the two repos
+  the change is net subtractive. Within ModelConnector the subscription route stays at about
+  its present size, because both of its capabilities are ruled general (see Cut 0).
 
 ## Target shape
 
@@ -229,8 +241,8 @@ crates/<daemon> (claude-connector today; Q2)
   credential.rs  TokenSource and CredentialTokenSource, moved out of backend.rs
   messages.rs  parameterised by (base_url, credential); no ENDPOINT const
   openai_chat.rs  new
-  cli/         the subscription route as one wire: backend, handle, launch, process,
-               stream, quota (Cut 0 decides what else stays)
+  cli/         the subscription route: backend, handle, launch, process, stream, quota
+               (the tools-off wire); lease, unit, meter (the agentic session)
   ask.rs       unchanged
 ```
 
@@ -305,7 +317,7 @@ crates/<daemon> (claude-connector today; Q2)
 - **Spend totals.** These are derived, notification-only state. They are written in the same
   replay-store transaction that records a result, so a replayed answer is never counted twice.
   They are read only by the usage readout.
-- **Deletion line.** Cut 0's slimming (as Q8 rules) and the deletions in Cuts 1-2 land before
+- **Deletion line.** Cut 0's topology deletions and the deletions in Cuts 1-2 land before
   `openai_chat.rs` exists.
 
 ## Cuts
@@ -314,69 +326,93 @@ Each cut is one Hands pass on a branch off forge main. Builds and tests run on Y
 `cargo test --locked --workspace` and `cargo test --locked --workspace --features
 model-connector/daemon`, scoped to the touched crate where possible.
 
-### Cut 0: inventory and slim the subscription route (Q1 ruled; deletions as Q8 rules)
+### Cut 0: inventory the subscription route and generalize the lease (Q1, Q8 ruled)
 
-The route stays. The question is how much of it a stranger running it on their own
-subscription needs. The earlier "about 5,800 lines" undercounted. Measured at `898779f`, the
-route is about 8,330 lines: about 2,980 of code and about 5,350 of tests, plus about 200 lines
-of lease wiring in `daemon.rs`, `main.rs` and the kit's `service.rs`. "Code" below is each file
-above its test module. Tests are the inline test module plus the external test files.
+Both subscription capabilities are general features, so nothing below is deleted as "ours
+only". The earlier "about 5,800 lines" undercounted. Measured at `898779f`, the route is about
+8,330 lines: about 2,980 of code and about 5,350 of tests, plus about 200 lines of lease wiring
+in `daemon.rs`, `main.rs` and the kit's `service.rs`. "Code" is each file above its test module.
+Tests are the inline test module plus the external test files.
 
-| Group | Files (code + tests) | Invariant it protects | Needed by a stranger's route? |
+| Group | Files (code + tests) | Invariant it protects | Capability |
 |---|---|---|---|
-| Child seam | `process.rs` (284 + 78) | One child per call, never retried. The child's whole process group dies with the call. Output reads are bounded by line, total and deadline. Stderr is kept only as a size. | **Yes.** Without it a hung or chatty CLI can pin the daemon or leak children. |
-| Argv and environment | `launch.rs` (163 + 52) | The child sees exactly the named variables and nothing inherited. The token reaches it on fd 3 (`CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`), never in env or argv. The system prompt is staged in a 0600 file removed on every exit. Every flag lives in one place to re-probe after a CLI upgrade. | **Yes.** This is the token's custody on the route. |
-| Stream reader | `stream.rs` (402 + 45) | The CLI's stream-json, which moves with the CLI, is read tolerantly. Usage is the turn's own since-last report. Failures are typed. A malformed window costs only itself. | **Yes.** |
-| Backend | `backend.rs` (473; most of the 2,811 lines of `backend/tests.rs`) | Tool-less turns only: tools or a final tool result are refused before any spawn. The binary must match its pinned SHA-256 before `ready`. The output schema goes to `--json-schema`. | **Yes**, minus `read_meter` and its constants (~25 lines, meter group). |
-| Session handle | `handle.rs` (308, tested in `backend/tests.rs`) | A resumed CLI session continues only the caller and transcript prefix it was minted for. The handle is HMAC-bound to caller, instructions, model, session and instance by the handle secret, so one caller cannot resume another's session. Anything unprovable re-seeds from the caller's transcript, which stays the truth. | **Yes, as quality and cost**, not correctness. Without it every turn re-seeds: earlier turns are flattened into one quoted text block (the model loses its own turn structure), and each call starts a fresh session (more plan usage on long conversations). Kept in the recommendation. |
-| Plan cell | `quota.rs` (187 + 218) | The plan's own windows as the CLI's `rate_limit_event` reports them, kept as the latest reading. They feed `usage_readout` and the provider's own refusal (`provider_rejects`), so the connector stops spawning into a plan the provider is refusing, until the provider's reset. | **Yes.** It is the route's visible usage, which the Q4 ruling asks for: "connector usage to be visible". Every real call refreshes it. |
-| Plan meter | `meter.rs` (221 + 430); `read_meter` in `backend.rs`; the meter fixture `claude-2.1.312-meter-call.jsonl` | Keeps the weekly reading fresh while leased Self runs and Persona turns burn the plan outside the connector. Leased runs report nothing back, so the meter makes the smallest real call when the reading is stale, and only while a lease is held or recently asked for. | **No. Our swarm only.** Its own doc says it is driven by lease state. Without leases every plan-spending call runs through the backend and refreshes the cell itself. |
-| Credential lease | `lease.rs` (685 + 321), `unit.rs` (136 + 225), `tests/lease.rs` (728), `tests/lease_wire_golden.rs` (134) and `fixtures/lease_v2/`; kit `service/lease.rs` (117 + 312) and the lease fields in `service.rs`; `validate_leases`, `lease_callers_of`, `start_leases`, `config add-lease-caller`, and config fields `lease_socket`, `lease_callers` and `lease_max_ms` | Lends the raw subscription token on a pipe fd to a process in a named systemd unit (`mind-self@` or `mind-persona@`). The peer is identified by kernel uid and unit invocation id. The lease lasts while the socket is open, one Self lease per caller. The same socket answers a usage readout to the `claude-lease` group. | **No. Our Self-run topology only.** It exists so a Mind's Self run can drive a full agentic `claude` with tools in its own unit. It assumes systemd, named unix accounts and our unit names. A stranger's route is the connector's own tool-less backend, which needs none of it. |
+| Child seam | `process.rs` (284 + 78) | One child per call, never retried. The child's whole process group dies with the call. Output reads are bounded by line, total and deadline. Stderr is kept only as a size. | tools-off route |
+| Argv and environment | `launch.rs` (163 + 52) | The child sees exactly the named variables and nothing inherited. The token reaches it on fd 3 (`CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`), never in env or argv. The system prompt is staged in a 0600 file removed on every exit. One place to re-probe after a CLI upgrade. | tools-off route |
+| Stream reader | `stream.rs` (402 + 45) | The CLI's moving stream-json is read tolerantly. Usage is the turn's own since-last report. Failures are typed. A malformed window costs only itself. | tools-off route; also feeds the plan cell |
+| Backend | `backend.rs` (473; most of `backend/tests.rs`, 2,811) | Tool-less turns only. The binary must match its pinned SHA-256 before `ready`. The output schema goes to `--json-schema`. | tools-off route; the meter's smallest call runs through it |
+| Session handle | `handle.rs` (308, tested in `backend/tests.rs`) | A resumed CLI session continues only the caller and transcript prefix it was minted for. It is HMAC-bound by the handle secret. Anything unprovable re-seeds from the caller's transcript. | tools-off route (quality and plan usage on multi-turn) |
+| Plan cell | `quota.rs` (187 + 218) | The plan's own windows from `rate_limit_event`, published as the usage readout, lent with each lease, and driving the provider's own refusal until its reset. | both |
+| Plan meter | `meter.rs` (221 + 430); `read_meter` in `backend.rs`; the meter fixture | Keeps the weekly reading fresh while a lent session burns the plan outside the connector. It runs only while a lease is held or lately asked for, so a quiet deployment spends nothing. | agentic session |
+| Credential lease | `lease.rs` (685 + 321), `tests/lease.rs` (728), `tests/lease_wire_golden.rs` (134) and `fixtures/lease_v2/`; kit `service/lease.rs` (117 + 312) | Lends the token on a pipe fd, never on disk, in env or in a frame. The borrower is identified by kernel uid and the systemd unit invocation its process runs in, never by anything it says. The lease ends at socket close, at invocation end, or at expiry. The provider's own refusal is repeated. Usage readout is offered to any peer that can reach the socket. | agentic session |
+| Unit lookup | `unit.rs` (136 + 225) | Which unit invocation a peer process runs in, read from its cgroup and `systemctl show`, via a pidfd so a recycled pid cannot lie. | agentic session |
 
-**Smallest correct body for a stranger:** child seam, argv and environment, stream reader,
-backend, session handle and plan cell. That is about 1,790 lines of code and about 3,200 of
-tests, roughly 5,000 lines with the tests.
+**Topology ties.** Only these tie the lease to our own deployment. Everything else above is
+already general.
+1. **Unit names are built, not configured.** `LeaseCaller::unit()` builds
+   `mind-self@<instance>.service` or `mind-persona@<instance>.service` from `turn` and
+   `unit_instance`. The validator `is_unit_instance` accepts only an instance string. A stranger
+   cannot name their own unit.
+2. **Lease kinds use our vocabulary.** `LeaseTurn { SelfRun, PersonaTurn }` (kit) means "one
+   lease per caller" and "one lease per unit invocation", named after our two organs. The lease
+   id suffix `:persona` and the refusal text "this process is not in the Self unit" carry the
+   same vocabulary.
+3. **Comments and errors assume our swarm**: "the swarm's sign of life", "a braked swarm",
+   `claude-lease-listener`.
+4. **No launcher ships.** The only client of the lease wire is Huginn's `mind-body` crate
+   (`lease_client.rs`, `mind-self-run`). A stranger who wants the agentic session has no way to
+   use the lease except writing that client again.
 
-**Removed under the recommendation (Q8 option a):** the meter, the lease and the unit groups
-with their kit and daemon wiring. That is about 1,380 lines of code and about 2,300 of tests,
-roughly 3,700 lines.
+**Not ties, kept as they are.** The `claude-lease` group, the socket path and the account names
+already come from the deployment's unit and config (gamecult-ops), not from code. The lease
+wire's message kinds (`claude_lease_request` and the others) are a contract with Huginn's client
+and stay unchanged. Requiring systemd also stays, as the connector's substrate: its credentials
+already arrive as systemd `LoadCredential`.
 
-What each removal gives up:
-- **Meter.** Our usage readout goes stale while anything burns the plan outside the connector.
-  With no leases, nothing does.
-- **Leases.** Minds can no longer run an agentic Claude Code session with tools on the shared
-  subscription. A Self run would need its own credential (its own login or key) or the
-  connector's tool-less route. The lease socket's usage readout for the `claude-lease` group
-  also goes; the kit's `usage_readout` over a caller key remains.
-- **Unit lookup.** This has no consumer once leases go.
-
-**Test weight is a separate finding.** `backend/tests.rs` is 2,811 lines for about 1,400 lines
-of backend, handle and launch code. That is not a topology question and is not cut here. Name
-it as a follow-up for a Soul read: which of its 64 tests pin behaviour that the slim body still
-promises.
-
-- **Change (Q8 option a).**
-  - Delete `meter.rs`, `lease.rs`, `unit.rs`, `read_meter`, the kit's `service/lease.rs`, the
-    lease fields and entry points in `service.rs`, `LeaseTurn`, the lease config fields and
-    verbs, the lease tests and fixtures, and the meter fixture.
-  - Move the CLI files under `cli/`. Move `TokenSource` and `CredentialTokenSource` to
-    `credential.rs`.
-  - Keep `quota.rs`, `handle.rs` and the handle secret.
+- **Change.**
+  - In the config row, `LeaseCallerConfig { unix_user, caller_id, turn, unit_instance }` becomes
+    `LeaseHolderConfig { unix_user, caller_id, provider, unit, scope }`:
+    - `provider` is the `ClaudeCodeCli` entry id whose token is lent;
+    - `unit` is a full systemd unit name taken verbatim, checked as one systemd unit name
+      (`name@instance.service` or `name.service`);
+    - `scope` is `PerCaller | PerInvocation`.
+  - `LeaseCaller::unit()` and `is_unit_instance` are deleted. The lender compares the peer's
+    unit to the configured name.
+  - In the kit, `LeaseTurn` becomes `LeaseScope { PerCaller, PerInvocation }` with the same
+    busy rules. The lease id suffix becomes `:invocation`. This is internal: the lease id is
+    opaque to holders, which only echo it.
+  - The CLI verbs: `config add-lease-holder --lease-user U --caller-id ID --provider P --unit
+    NAME --scope per-caller|per-invocation`. The verb `add-lease-caller` is deleted.
+  - Refusal text and comments name "the configured unit", not the Self unit or the swarm.
+  - New verb `<daemon> lease run --socket PATH -- claude ARGS...`, about 150 lines. It asks for a
+    lease and receives the pipe fd. It starts `claude` with that fd as
+    `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, which is the same delivery `launch.rs` uses and
+    Huginn's `mind-self-run` already relies on. It holds the socket until the child exits and
+    exits with the child's status. With this verb a stranger can run the agentic session from
+    their own unit. Huginn's client may move to it later; that is not required.
+- **Lines.** About -40 (the unit construction, `is_unit_instance`, the Self/Persona branches)
+  and about +150 code and +150 tests for `lease run`. The route ends at about 8,600 lines: about
+  3,100 code and 5,500 tests. Nothing in the inventory comes out, because each code group
+  carries one of the two ruled capabilities.
+- **What the generalization gives up.** Our installer can no longer derive the unit from a Mind
+  name; it writes `mind-self@<mind>.service` in full. The lease kinds lose the organ names our
+  runbooks used.
 - **Proof.**
-  - `rg -n "lease|Lease|meter|PeerUnit|systemctl" crates` is empty outside CHANGELOG and README
-    history.
-  - A subscription document with no lease fields passes `config check` against a fake
-    credential directory and a pinned fake binary.
-  - The CLI backend's remaining tests pass unchanged.
-  - A rate-limit rejection in a fake child's stream refuses the next request without a spawn,
-    then admits again after the reported reset.
-  - The kit wire goldens and `published_schemas.rs` are unchanged.
-- **Ops follow-up** (gamecult-ops, separate pass): drop `Group=claude-lease` and
-  `RuntimeDirectory` from the connector unit, and `CLAUDE_LEASE_SOCKET` from
-  `mind-self@.service`. `mind-self@` then needs a credential of its own, or it stops.
-
-If Q8 keeps leases, Cut 0 is only the move into `cli/` and `credential.rs`. The lease rows then
-bind to the `ClaudeCodeCli` entry's id instead of the connector-wide `auth`.
+  - A holder row naming `agent@alice.service` with scope `per-invocation` leases to a process
+    in that unit (fake `PeerUnits`). The same uid in `other.service` is refused `UnknownCaller`.
+  - `rg -n "mind-self|mind-persona|SelfRun|PersonaTurn|swarm" crates` is empty outside
+    CHANGELOG.
+  - `lease_wire_golden.rs` still passes byte for byte: the wire is unchanged.
+  - `lease run` against a fake lender starts a fake `claude` whose fd 3 reads the token, and
+    neither its environment nor its argv contains it. The lease ends, and the lender sees the
+    close, when the child exits. The verb exits with the child's status.
+  - A per-caller holder's second lease is refused `Busy`.
+- **Ops follow-up** (gamecult-ops): the installer writes full unit names for each Mind's
+  holder row.
+- **Soul follow-up (test weight, not a topology cut).** `backend/tests.rs` is 2,811 lines for
+  about 1,400 lines of backend, handle and launch code. `meter.rs` carries 430 lines of tests
+  for 221 of code, and `quota.rs` 218 for 187. A Soul read should name which tests pin behaviour
+  the route still promises and which duplicate one another. That is the remaining lever on the
+  route's size.
 
 ### Cut 1: provider tag per model in the kit
 
@@ -410,7 +446,8 @@ bind to the `ClaudeCodeCli` entry's id instead of the connector-wide `auth`.
   - Deletes `ClaudeAuth`, `MODEL_PREFIX`, `has_model_id_form`, `rejects_forced_tool_choice` and
     `ENDPOINT`.
   - `MessagesBackend` is built per provider entry from `(base_url, credential)`.
-  - The CLI backend is built from its `ClaudeCodeCli` entry.
+  - The CLI backend is built from its `ClaudeCodeCli` entry. The lease lender lends that
+    entry's credential, and its holder rows name the entry.
     - Its provider tag is the entry id, no longer the `claude-code` const.
     - Its `credential` is the OAuth token.
     - The handle binds the entry id where it bound `PROVIDER`.
@@ -566,7 +603,7 @@ it is overruled. The size concern becomes Cut 0's inventory and question Q8.
 
 - **keep.** Costs nothing, but the name now lies on every path: 16 files and about 200 lines in
   gamecult-ops name it, along with `/etc/gamecult/claude-connector`, the user `claude-connector`
-  and the group `claude-lease`.
+  and the group `claude-lease` (the group is deployment config and may keep its name).
 - **rename-with-v3.** Crate `model-connector-daemon`, binary `model-connector` (`model-connector
   serve|config|ask`), unit `model-connector.service`, `/etc/gamecult/model-connector`, user
   `model-connector`. Done in the same deployment that re-authors the v3 document anyway.
@@ -650,33 +687,18 @@ not by a cap. The options not taken: a fail-closed ledger with ceilings (the sha
   explicitly, so the degrade is visible in config, not in code.
 - **Depends on it:** the installer's rows and Cut 3's goldens.
 
-### Q8. Do the credential lease and the plan meter stay?
+### Q8. Do the credential lease and the plan meter stay? RULED 2026-12-03
 
-They serve only our own swarm. The lease lends the raw subscription token to a `mind-self@` or
-`mind-persona@` unit, so a Mind can run agentic Claude Code with tools on the shared
-subscription. It identifies the borrower by uid and systemd unit invocation, and it assumes our
-account and unit names. The meter exists only because leased runs burn the plan without
-reporting back. A stranger's subscription route is the connector's own tool-less backend and
-needs neither. Together with the unit lookup and their wiring, they are about 3,700 of the
-route's 8,330 lines. Cut 0 has the line-by-line inventory.
+Operator, relayed by the coordinator across two exchanges: "Sorry, what? The Self *is* a
+tool-using Claude Code session, isn't it? And so are the Eureka sub-agents it spawns?"; "I
+dunno, it actually seems more legit to just let the Claude session use its own tools, rather
+than using the subscription as a model within our harness"; "Leave the tools-off functionality,
+it's still a legitimate use case and it's up to the user to be responsible".
 
-- **a. cut both.** The route keeps the child seam, argv and env, stream, backend, session handle
-  and plan cell: about 5,000 lines with tests. We give up Minds running agentic Claude Code on
-  the shared subscription. Every Self run then needs its own login, its own key, or the
-  tool-less route. We also give up the lease socket's group readout.
-- **b. keep both, rebound to the CLI entry.** Nothing is lost. The route stays about 8,330
-  lines, and the swarm-specific lease rows sit in a config a stranger also reads.
-- **c. move them out.** Leases and the meter become a separate optional crate or binary
-  feature (`lease`) that our deployment enables. The default build is the slim route, and our
-  topology keeps working. The cost: a feature seam through `daemon.rs` and the kit's
-  `service.rs`, and a second build configuration to test.
-- **Recommendation: a (moderate).** No lease caller has run since the swarm ended on
-  2026-11-17, and the subscription is ending. The terms note on people-facing automation also
-  weighs against lending a consumer subscription to Minds. If you expect Minds to run agentic
-  Claude Code on a subscription again, choose c, not b. It keeps strangers' builds slim at the
-  price of one feature seam.
-- **Depends on it:** what Cut 0 deletes, whether Cut 2 carries lease rows, the gamecult-ops
-  `claude-lease` group and `mind-self@`'s lease socket, and the Q2 rename's scope.
+Both stay as general features. My recommendation (cut both) is overruled. It rested on a wrong
+premise: I said leases served only our swarm, when an agentic Claude Code session on a lent
+token is a general use of a subscription. The lease is generalized in Cut 0 instead of cut. The
+meter stays with it, covering the lent session's plan use.
 
 ## Considered and not placed on a question
 
