@@ -231,14 +231,22 @@ fn render(request: &ProviderRequest) -> Result<Value, String> {
     body.insert("model".into(), json!(request.model));
     body.insert("max_tokens".into(), json!(request.max_output_tokens));
 
-    body.insert(
-        "system".into(),
-        json!([{"type": "text", "text": request.instructions}]),
-    );
+    // Breakpoints, when caching is asked: after the tools, after the system
+    // prompt and on the last message (three of the API's four). The render
+    // order is tools, system, messages, and an entry is written only where a
+    // breakpoint sits, so the stable prefix is reused by a later turn whose
+    // messages differ.
+    let mark = request.cache_retention.map(cache_mark);
+
+    let mut system = json!({"type": "text", "text": request.instructions});
+    if let Some(mark) = &mark {
+        system["cache_control"] = mark.clone();
+    }
+    body.insert("system".into(), json!([system]));
 
     let mut messages = messages_of(&request.input)?;
-    if let Some(retention) = request.cache_retention {
-        mark_cache_breakpoint(&mut messages, retention);
+    if let Some(mark) = &mark {
+        mark_last_message(&mut messages, mark.clone());
     }
     body.insert("messages".into(), Value::Array(messages));
 
@@ -252,6 +260,9 @@ fn render(request: &ProviderRequest) -> Result<Value, String> {
                 "description": tool.description,
                 "input_schema": schema,
             }));
+        }
+        if let (Some(mark), Some(last)) = (&mark, tools.last_mut()) {
+            last["cache_control"] = mark.clone();
         }
         body.insert("tools".into(), Value::Array(tools));
         let kind = if request.tool_choice == ToolChoice::Required {
@@ -389,13 +400,16 @@ fn block_of(item: &InputItem) -> Result<(Role, Value), String> {
     })
 }
 
-/// Puts the one breakpoint on the last block of the last message that can
-/// carry it (a thinking block cannot).
-fn mark_cache_breakpoint(messages: &mut [Value], retention: CacheRetention) {
-    let mark = match retention {
+fn cache_mark(retention: CacheRetention) -> Value {
+    match retention {
         CacheRetention::Short => json!({"type": "ephemeral"}),
         CacheRetention::Long => json!({"type": "ephemeral", "ttl": "1h"}),
-    };
+    }
+}
+
+/// Puts the breakpoint on the last block of the last message that can carry
+/// it (a thinking block cannot).
+fn mark_last_message(messages: &mut [Value], mark: Value) {
     let Some(blocks) = messages
         .last_mut()
         .and_then(|message| message["content"].as_array_mut())

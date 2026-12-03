@@ -420,7 +420,11 @@ fn t_c0_cache_control_long() {
 
     asked.cache_retention = Some(CacheRetention::Long);
     let body = render(&asked).unwrap();
-    assert_eq!(count(&body), 1);
+    assert_eq!(count(&body), 2, "the system prompt and the last message");
+    assert_eq!(
+        body["system"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
+    );
     let blocks = &body["messages"][2]["content"];
     assert!(blocks[0].get("cache_control").is_none());
     assert_eq!(
@@ -430,11 +434,46 @@ fn t_c0_cache_control_long() {
 
     asked.cache_retention = Some(CacheRetention::Short);
     let body = render(&asked).unwrap();
-    assert_eq!(count(&body), 1);
+    assert_eq!(count(&body), 2);
+    assert_eq!(
+        body["system"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
     assert_eq!(
         body["messages"][2]["content"][1]["cache_control"],
         json!({"type": "ephemeral"})
     );
+}
+
+#[test]
+fn caching_marks_the_last_tool_and_the_system_prompt_so_the_prefix_outlives_the_turn() {
+    let mut asked = request();
+    asked.tools = vec![
+        ToolDefinition {
+            name: "first".to_string(),
+            description: "one".to_string(),
+            parameters_json: r#"{"type":"object"}"#.to_string(),
+        },
+        ToolDefinition {
+            name: "second".to_string(),
+            description: "two".to_string(),
+            parameters_json: r#"{"type":"object"}"#.to_string(),
+        },
+    ];
+    let count = |body: &Value| body.to_string().matches("cache_control").count();
+    assert_eq!(
+        count(&render(&asked).unwrap()),
+        0,
+        "no retention, no breakpoint"
+    );
+
+    asked.cache_retention = Some(CacheRetention::Long);
+    let body = render(&asked).unwrap();
+    let mark = json!({"type": "ephemeral", "ttl": "1h"});
+    assert_eq!(count(&body), 3, "at most the API's four: {body}");
+    assert!(body["tools"][0].get("cache_control").is_none());
+    assert_eq!(body["tools"][1]["cache_control"], mark);
+    assert_eq!(body["system"][0]["cache_control"], mark);
 }
 
 #[test]
