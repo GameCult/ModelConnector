@@ -216,7 +216,7 @@ fn allowed_models_must_be_subset_of_configured_models() {
         "deepseek-flash",
         "gpt-5",
         "custom/model-1",
-        "claude-opus-5-1",
+        "claude-sonnet-5-5",
     ] {
         let mut config = valid();
         config.models.push(model_row(good, "claude-code"));
