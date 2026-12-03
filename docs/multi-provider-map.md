@@ -1,7 +1,9 @@
 # Multi-provider connector: cut map
 
 Imagination pass `multi-provider-map`, 2026-12-03, against ModelConnector main `898779f`.
-This is a map, not an adopted plan. The forks in "Open questions" are open until ruled.
+Revision 2, 2026-12-03: Q1 and Q4 are ruled, the subscription route becomes a provider entry,
+an inventory and slimming cut is added, and Q8 is new. This is a map, not an adopted plan.
+The forks in "Open questions" are open until ruled.
 
 ## Directions in force
 
@@ -24,9 +26,19 @@ This is a map, not an adopted plan. The forks in "Open questions" are open until
   changes.
 - `eureka-body:ruling:connector-opaque-state-item`: reasoning state is one opaque transcript item
   `{provider, model, bytes}`. Callers replay it and never inspect it.
+- Operator, relayed by the coordinator on 2026-12-03, rules Q1: "don't remove the sub route,
+  it's a useful thing for the connector to be able to do. Remember, again, we're not just
+  building for our immediate needs. That being said 5800 lines is a bit much for that". The
+  subscription CLI route stays as an ordinary provider entry, slimmed to what a stranger
+  deploying it with their own subscription needs (Cut 0, Q8).
+- Operator, relayed by the coordinator on 2026-12-03, rules Q4: "on spending, provider's own
+  limit is fine. We want connector usage to be visible, but it's up to the caller to monitor
+  quota." The provider's own limit is the only governor. Each call's cost is computed from the
+  model table and shown; the connector gates nothing on it (Cut 5). Soul finding
+  `mb-spend-unbounded` closes by this ruling, not by a cap.
 - `eureka-body:ruling:tear-out-dollar-metering` (Operator, 2026-10-31): "no dollar figure can
-  refuse, delay or bill anything". Its premise was the subscription meter. Q4 asks whether the
-  premise still holds on keys.
+  refuse, delay or bill anything". The Q4 ruling keeps this: costs become visible and stay
+  powerless.
 - `eureka-body:ruling:connector-owner` (Defaulted, 2026-10-02) chose one kit and several
   daemons, and did not adopt LiteLLM. The operator's new direction ("single point pluggable
   provider abstraction") replaces "several daemons" with one daemon and many entries. Its
@@ -39,8 +51,8 @@ This is a map, not an adopted plan. The forks in "Open questions" are open until
    "dollar-era" document. On the API-key path, Soul finding
    `eureka-body:finding:cut-connector-messages-backend.s1.mb-spend-unbounded` is still in force:
    a key's spend has no bound in the connector. "The connector stays the only spend ledger"
-   therefore means "the connector stays the only place a ledger could live". Whether one should
-   exist is Q4.
+   therefore means "the connector stays the only place a ledger could live". Q4 (ruled) makes
+   it a visible record with no power to refuse.
 2. **The deepest Anthropic-only point is in the kit, not in `messages.rs`.**
    `TransportService` holds one `provider: String`, which `serve` takes from
    `ProviderBackend::provider()`
@@ -107,6 +119,15 @@ This is a map, not an adopted plan. The forks in "Open questions" are open until
      https://forum.inductiveautomation.com/t/catalyst-gemini-3-x-via-openai-compatible-provider-tool-calls-fail-with-missing-thought-signature-400/117979.
      Structured output is supported through `response_format` (the page shows SDK `parse` only).
      The page does not document a cached-token usage field.
+8. **The provider's own refusal is service-wide.** `provider_rejects` (`service.rs` ~107, used
+   ~451) refuses every new request while any plan window reports a rejection. With a
+   subscription entry beside DeepSeek, an exhausted plan would refuse the DeepSeek lanes too.
+   The refusal has to apply only to the models routed to the provider whose plan it is (Cut 1).
+9. **Cost on the receipt is a contract change.** `TransportReceipt` and `Usage` are
+   `deny_unknown_fields` v4 documents, and the kit speaks v4 only. A cost field means a v5
+   contract and a coordinated kit-rev bump in every caller: Ghostlight, and the Huginn and
+   Bifrost Persona path. Callers' code does not change, because they can ignore the field. Their
+   dependency pin does. The usage readout likewise becomes `usage_readout.v2` (Cut 5).
 
 ## Pre-implementation statement
 
@@ -129,14 +150,13 @@ This is a map, not an adopted plan. The forks in "Open questions" are open until
   - One backend serves each wire format.
   - The auth switch, the `claude-` id shape and the forced-tool-choice family list are deleted
     and become table data.
-- **Cut line.** If Q1 rules "cut now": the whole subscription path, about 5,400 source and test
-  lines in `claude-connector` plus the kit's lease module (429 lines). In every case:
-  `ClaudeAuth`, `MODEL_PREFIX`, `has_model_id_form`, `rejects_forced_tool_choice`, the
-  `ENDPOINT` const and `ProviderBackend::provider()`.
-- **Subtraction budget.** `openai_chat.rs` is new, at about the size of `messages.rs` (650
-  lines). Against it: the CLI path if Q1 rules a cut, two code tables, and the auth switch.
-  Ghostlight deletes `local_inference.rs` (2,270 lines with tests) and its prefix router. Across
-  the two repos the change is net subtractive.
+- **Cut line.** In every case: `ClaudeAuth`, `MODEL_PREFIX`, `has_model_id_form`,
+  `rejects_forced_tool_choice`, the `ENDPOINT` const and `ProviderBackend::provider()`. If Q8
+  rules leases and the meter out: about 3,700 lines of the subscription route (Cut 0 inventory).
+- **Subtraction budget.** New code: `openai_chat.rs` at about the size of `messages.rs` (650
+  lines), and Cut 5's price rows and spend totals. Against it: two code tables, the auth switch,
+  the lease and meter groups if Q8 rules them out, and Ghostlight's `local_inference.rs` (2,270
+  lines with tests) with its prefix router. Across the two repos the change is net subtractive.
 
 ## Target shape
 
@@ -148,10 +168,16 @@ is refused at load, as v2 refused the dollar era, and the installer authors the 
 ```
 providers: [ProviderEntry]
   id           provider tag; also the ReasoningState.provider and receipt tag ("deepseek")
-  wire         AnthropicMessages | OpenAiChat
-  base_url     https://... including any version path; http only to a loopback address
-  credential   Option<systemd credential name>; None only for a loopback base_url
-  strict_unsupported  [JSON Schema keyword]   // OpenAiChat only; see Q6
+  credential   Option<systemd credential name>: an API key, or for ClaudeCodeCli the
+               subscription's OAuth token; None only for a loopback HTTP base_url
+  wire         one of:
+    AnthropicMessages { base_url }
+    OpenAiChat        { base_url, strict_unsupported: [JSON Schema keyword] }   // Q6
+    ClaudeCodeCli     { binary, binary_sha256, work_dir, config_dir, prompt_dir,
+                        handle_secret_credential, instance, child limits }
+               base_url: https://... including any version path; http only to loopback.
+               At most one ClaudeCodeCli entry per document (see Cut 1: one plan per
+               deployment keeps the usage readout's plan windows unambiguous).
 
 models: [ModelRow]
   id                  what a caller names in ProviderRequest.model and allowed_models
@@ -162,11 +188,22 @@ models: [ModelRow]
   forced_tool_choice  Always | WithoutThinking | Never
   output_schema       Native | None                 // see Q5
   strict_tools        bool                          // OpenAiChat: tools sent "strict": true
-  price               Option<PriceRow>              // see Q4; not a governor unless ruled
+  price               Option<PriceRow>              // Cut 5; shown, never a governor
+
+PriceRow
+  base     {input, cache_read, cache_write, output}  micro-USD per million tokens
+  bands    [{weekdays, utc_hours, rates}]            first match at the call's UTC hour wins,
+                                                     else base (DeepSeek: base = off-peak,
+                                                     one band = Mon-Fri 01-04 and 06-10 at peak)
 
 callers: [CallerConfig]   unchanged; every allowed_models entry must be a ModelRow.id
 listen, replay_store, serve and socket bounds   unchanged
 ```
+
+ClaudeCodeCli rows: `upstream` is the claude model name, `efforts` map to `--effort` values,
+`forced_tool_choice = Never` (the route is tool-less), and `output_schema = Native`
+(`--json-schema`). `price` is usually absent, because a subscription has no per-token price.
+The plan windows are its visible usage.
 
 Nothing in the table has a default. `config init` takes the providers and models as flags, or
 `config add-provider` and `config add-model` verbs, and refuses a document with no provider. No
@@ -182,7 +219,9 @@ crates/model-connector (kit)
                ProviderRoutes: model id -> provider tag; tag derived per invocation
                partition_reasoning(request, tag_of(request.model)); admits_result compares
                the receipt to that same derived tag
-  serve.rs     ProviderBackend loses provider(); serve takes ProviderRoutes
+               provider_rejects applies only to invocations routed to the plan's owner tag
+  serve.rs     ProviderBackend loses provider(); plan_quota names its owner tag;
+               serve takes ProviderRoutes
 crates/<daemon> (claude-connector today; Q2)
   config.rs / daemon.rs   v3 document, validation, readiness per provider entry
   router.rs    the one ProviderBackend: model row -> provider entry -> wire backend;
@@ -190,6 +229,8 @@ crates/<daemon> (claude-connector today; Q2)
   credential.rs  TokenSource and CredentialTokenSource, moved out of backend.rs
   messages.rs  parameterised by (base_url, credential); no ENDPOINT const
   openai_chat.rs  new
+  cli/         the subscription route as one wire: backend, handle, launch, process,
+               stream, quota (Cut 0 decides what else stays)
   ask.rs       unchanged
 ```
 
@@ -247,7 +288,10 @@ crates/<daemon> (claude-connector today; Q2)
   wire.
 - **Forbidden writers. After the cuts, these must not decide:**
   - `ProviderBackend::provider()`, which is deleted.
-  - `ClaudeAuth` and `validate_leases`'s auth gate, which are deleted.
+  - `ClaudeAuth` and `validate_leases`'s auth gate, which are deleted. The CLI route is chosen
+    per model by the table, never per connector.
+  - The service-wide `provider_rejects`, which becomes per-route.
+  - Any cost figure, as a refusal, delay or retry input (Q4 ruling).
   - `has_model_id_form` and `MODEL_PREFIX`, which are deleted.
   - `rejects_forced_tool_choice`, which is deleted and replaced by the column.
   - `messages::ENDPOINT`, which is deleted; tests pass a loopback base URL.
@@ -258,7 +302,10 @@ crates/<daemon> (claude-connector today; Q2)
   `validate()`, and readiness checks every provider entry's credential. The replay path answers
   recorded results without consulting the table, so a table edit never changes a recorded
   answer.
-- **Deletion line.** Cut 0 (if ruled) and the deletions in Cuts 1-2 land before
+- **Spend totals.** These are derived, notification-only state. They are written in the same
+  replay-store transaction that records a result, so a replayed answer is never counted twice.
+  They are read only by the usage readout.
+- **Deletion line.** Cut 0's slimming (as Q8 rules) and the deletions in Cuts 1-2 land before
   `openai_chat.rs` exists.
 
 ## Cuts
@@ -267,29 +314,69 @@ Each cut is one Hands pass on a branch off forge main. Builds and tests run on Y
 `cargo test --locked --workspace` and `cargo test --locked --workspace --features
 model-connector/daemon`, scoped to the touched crate where possible.
 
-### Cut 0: cut the subscription path (only if Q1 rules "cut now")
+### Cut 0: inventory and slim the subscription route (Q1 ruled; deletions as Q8 rules)
 
-- **Delete.**
-  - In `claude-connector`: `backend.rs`, `handle.rs`, `launch.rs`, `process.rs`, `stream.rs`,
-    `meter.rs`, `quota.rs`, `lease.rs`, `unit.rs` and their tests.
-  - The test files `tests/lease.rs` and `tests/lease_wire_golden.rs`, and the fixtures
-    `tests/fixtures/lease_v2/` and `claude-2.1.312-meter-call.jsonl`.
-  - In the kit: `service/lease.rs`, the lease entry points in `service.rs` and `LeaseTurn`.
-- **Move.** `TokenSource` and `CredentialTokenSource` go to `credential.rs`.
-- **Remove these config fields:** `claude_binary*`, `work_dir`, `config_dir`, `prompt_dir`,
-  `handle_secret_credential`, `instance`, `max_line_bytes`, `stderr_tail_bytes`, `lease_*`,
-  `auth`.
-- **Kept on purpose.** `PlanQuotaSnapshot` and `usage_readout` stay: they are the place a
-  provider balance would go (Q4). The provider's own refusal (`provider_rejects`) stays.
+The route stays. The question is how much of it a stranger running it on their own
+subscription needs. The earlier "about 5,800 lines" undercounted. Measured at `898779f`, the
+route is about 8,330 lines: about 2,980 of code and about 5,350 of tests, plus about 200 lines
+of lease wiring in `daemon.rs`, `main.rs` and the kit's `service.rs`. "Code" below is each file
+above its test module. Tests are the inline test module plus the external test files.
+
+| Group | Files (code + tests) | Invariant it protects | Needed by a stranger's route? |
+|---|---|---|---|
+| Child seam | `process.rs` (284 + 78) | One child per call, never retried. The child's whole process group dies with the call. Output reads are bounded by line, total and deadline. Stderr is kept only as a size. | **Yes.** Without it a hung or chatty CLI can pin the daemon or leak children. |
+| Argv and environment | `launch.rs` (163 + 52) | The child sees exactly the named variables and nothing inherited. The token reaches it on fd 3 (`CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`), never in env or argv. The system prompt is staged in a 0600 file removed on every exit. Every flag lives in one place to re-probe after a CLI upgrade. | **Yes.** This is the token's custody on the route. |
+| Stream reader | `stream.rs` (402 + 45) | The CLI's stream-json, which moves with the CLI, is read tolerantly. Usage is the turn's own since-last report. Failures are typed. A malformed window costs only itself. | **Yes.** |
+| Backend | `backend.rs` (473; most of the 2,811 lines of `backend/tests.rs`) | Tool-less turns only: tools or a final tool result are refused before any spawn. The binary must match its pinned SHA-256 before `ready`. The output schema goes to `--json-schema`. | **Yes**, minus `read_meter` and its constants (~25 lines, meter group). |
+| Session handle | `handle.rs` (308, tested in `backend/tests.rs`) | A resumed CLI session continues only the caller and transcript prefix it was minted for. The handle is HMAC-bound to caller, instructions, model, session and instance by the handle secret, so one caller cannot resume another's session. Anything unprovable re-seeds from the caller's transcript, which stays the truth. | **Yes, as quality and cost**, not correctness. Without it every turn re-seeds: earlier turns are flattened into one quoted text block (the model loses its own turn structure), and each call starts a fresh session (more plan usage on long conversations). Kept in the recommendation. |
+| Plan cell | `quota.rs` (187 + 218) | The plan's own windows as the CLI's `rate_limit_event` reports them, kept as the latest reading. They feed `usage_readout` and the provider's own refusal (`provider_rejects`), so the connector stops spawning into a plan the provider is refusing, until the provider's reset. | **Yes.** It is the route's visible usage, which the Q4 ruling asks for: "connector usage to be visible". Every real call refreshes it. |
+| Plan meter | `meter.rs` (221 + 430); `read_meter` in `backend.rs`; the meter fixture `claude-2.1.312-meter-call.jsonl` | Keeps the weekly reading fresh while leased Self runs and Persona turns burn the plan outside the connector. Leased runs report nothing back, so the meter makes the smallest real call when the reading is stale, and only while a lease is held or recently asked for. | **No. Our swarm only.** Its own doc says it is driven by lease state. Without leases every plan-spending call runs through the backend and refreshes the cell itself. |
+| Credential lease | `lease.rs` (685 + 321), `unit.rs` (136 + 225), `tests/lease.rs` (728), `tests/lease_wire_golden.rs` (134) and `fixtures/lease_v2/`; kit `service/lease.rs` (117 + 312) and the lease fields in `service.rs`; `validate_leases`, `lease_callers_of`, `start_leases`, `config add-lease-caller`, and config fields `lease_socket`, `lease_callers` and `lease_max_ms` | Lends the raw subscription token on a pipe fd to a process in a named systemd unit (`mind-self@` or `mind-persona@`). The peer is identified by kernel uid and unit invocation id. The lease lasts while the socket is open, one Self lease per caller. The same socket answers a usage readout to the `claude-lease` group. | **No. Our Self-run topology only.** It exists so a Mind's Self run can drive a full agentic `claude` with tools in its own unit. It assumes systemd, named unix accounts and our unit names. A stranger's route is the connector's own tool-less backend, which needs none of it. |
+
+**Smallest correct body for a stranger:** child seam, argv and environment, stream reader,
+backend, session handle and plan cell. That is about 1,790 lines of code and about 3,200 of
+tests, roughly 5,000 lines with the tests.
+
+**Removed under the recommendation (Q8 option a):** the meter, the lease and the unit groups
+with their kit and daemon wiring. That is about 1,380 lines of code and about 2,300 of tests,
+roughly 3,700 lines.
+
+What each removal gives up:
+- **Meter.** Our usage readout goes stale while anything burns the plan outside the connector.
+  With no leases, nothing does.
+- **Leases.** Minds can no longer run an agentic Claude Code session with tools on the shared
+  subscription. A Self run would need its own credential (its own login or key) or the
+  connector's tool-less route. The lease socket's usage readout for the `claude-lease` group
+  also goes; the kit's `usage_readout` over a caller key remains.
+- **Unit lookup.** This has no consumer once leases go.
+
+**Test weight is a separate finding.** `backend/tests.rs` is 2,811 lines for about 1,400 lines
+of backend, handle and launch code. That is not a topology question and is not cut here. Name
+it as a follow-up for a Soul read: which of its 64 tests pin behaviour that the slim body still
+promises.
+
+- **Change (Q8 option a).**
+  - Delete `meter.rs`, `lease.rs`, `unit.rs`, `read_meter`, the kit's `service/lease.rs`, the
+    lease fields and entry points in `service.rs`, `LeaseTurn`, the lease config fields and
+    verbs, the lease tests and fixtures, and the meter fixture.
+  - Move the CLI files under `cli/`. Move `TokenSource` and `CredentialTokenSource` to
+    `credential.rs`.
+  - Keep `quota.rs`, `handle.rs` and the handle secret.
 - **Proof.**
-  - `rg -n "claude_binary|lease|LeaseTurn|ClaudeAuth|OAuthToken" crates` is empty outside
-    CHANGELOG/README history notes.
-  - A config with only the Messages fields passes `config check` against a fake credential
-    dir.
-  - The kit wire goldens (`wire_golden_v4.rs`) and `published_schemas.rs` are unchanged.
-- **Ops follow-up** (gamecult-ops, separate pass): drop `LoadCredential=claude-token`,
-  `handle-secret`, `Group=claude-lease` and `RuntimeDirectory` from the unit, and
-  `CLAUDE_LEASE_SOCKET` from `mind-self@.service`.
+  - `rg -n "lease|Lease|meter|PeerUnit|systemctl" crates` is empty outside CHANGELOG and README
+    history.
+  - A subscription document with no lease fields passes `config check` against a fake
+    credential directory and a pinned fake binary.
+  - The CLI backend's remaining tests pass unchanged.
+  - A rate-limit rejection in a fake child's stream refuses the next request without a spawn,
+    then admits again after the reported reset.
+  - The kit wire goldens and `published_schemas.rs` are unchanged.
+- **Ops follow-up** (gamecult-ops, separate pass): drop `Group=claude-lease` and
+  `RuntimeDirectory` from the connector unit, and `CLAUDE_LEASE_SOCKET` from
+  `mind-self@.service`. `mind-self@` then needs a credential of its own, or it stops.
+
+If Q8 keeps leases, Cut 0 is only the move into `cli/` and `credential.rs`. The lease rows then
+bind to the `ClaudeCodeCli` entry's id instead of the connector-wide `auth`.
 
 ### Cut 1: provider tag per model in the kit
 
@@ -299,6 +386,8 @@ model-connector/daemon`, scoped to the touched crate where possible.
   - `TransportService::open` and `with_store` take it in place of `provider: &str`.
   - `partition_reasoning` and `admits_result` use the tag derived from the invocation's model.
   - `ProviderBackend::provider()` is deleted.
+  - `ProviderBackend::plan_quota()` returns the snapshot together with the tag of the provider
+    whose plan it is. `provider_rejects` refuses only invocations routed to that tag.
   - The daemon passes routes built from its allowed models, all mapping to its current tag, so
     there is no behaviour change yet.
 - **Proof (negative tests in `service.rs`).**
@@ -308,17 +397,25 @@ model-connector/daemon`, scoped to the touched crate where possible.
   - A result whose receipt names the other route's tag is answered as the typed stand-in
     failure.
   - A model with no route is refused as not allowed.
+  - A rejecting plan owned by tag `p` refuses a model routed to `p` and admits a model routed
+    to `q`.
   - Wire goldens are unchanged: the contract does not move.
 
-### Cut 2: the v3 document and the router, one wire
+### Cut 2: the v3 document and the router, two wires
 
 - **Change.**
   - Adds the `providers` and `models` rows (without `price`, which is Cut 5) and new type id
     v3, and the `config add-provider` and `add-model` verbs.
   - `allowed_models` must be a subset of the model ids.
-  - Deletes `ClaudeAuth` (if Cut 0 has not), `MODEL_PREFIX`, `has_model_id_form`,
-    `rejects_forced_tool_choice` and `ENDPOINT`.
+  - Deletes `ClaudeAuth`, `MODEL_PREFIX`, `has_model_id_form`, `rejects_forced_tool_choice` and
+    `ENDPOINT`.
   - `MessagesBackend` is built per provider entry from `(base_url, credential)`.
+  - The CLI backend is built from its `ClaudeCodeCli` entry.
+    - Its provider tag is the entry id, no longer the `claude-code` const.
+    - Its `credential` is the OAuth token.
+    - The handle binds the entry id where it bound `PROVIDER`.
+    - At most one `ClaudeCodeCli` entry is allowed.
+    - CLI rows map `efforts` to `--effort` values.
   - `router.rs` dispatches by model row and rewrites `model` to `upstream`.
   - `forced_tool_choice`, `efforts` and `output_schema` apply in `messages.rs` from the row.
   - Readiness reads every entry's credential and names the entry id on failure, never the
@@ -335,6 +432,11 @@ model-connector/daemon`, scoped to the touched crate where possible.
     own fake, with its own key header and the upstream name in the body. The receipts carry each
     entry id.
   - A model row with `forced_tool_choice = Never` refuses `Required` before sending.
+  - One document holding a `ClaudeCodeCli` entry (fake pinned binary) and an
+    `AnthropicMessages` entry (loopback fake) answers a CLI model through a child and a Messages
+    model through HTTP. Each receipt carries its own entry id. A CLI handle replayed to the
+    Messages model is dropped as foreign, and the reverse holds too.
+  - A second `ClaudeCodeCli` entry is refused.
   - `rg -n "api.anthropic.com|claude-" crates/*/src` is empty outside test fixtures and doc
     comments that cite docs.
   - `config init` with no provider flag fails, naming the flag.
@@ -370,18 +472,39 @@ model-connector/daemon`, scoped to the touched crate where possible.
   - The request digest (`provider_request_sha256`) is unchanged: the rewrite happens below the
     contract.
 
-### Cut 5: price rows and spend (only as Q4 rules)
+### Cut 5: price rows, cost on the receipt, spend totals in the readout (Q4 ruled)
 
-- **Change.** Under the recommended option, `PriceRow` holds micro-USD per million tokens for
-  input, cache read, cache write and output, plus optional UTC peak windows with their own
-  rates. The row is read only to compute a per-call cost from the provider-reported `Usage`.
-  The cost is shown in the usage readout and governs nothing. There is no family-name price
-  lookup anywhere.
+This cut touches the contract, so it lands as the v5 contract with every caller's kit rev bumped
+together (see note 9).
+
+- **Change.**
+  - `ModelRow.price` is a `PriceRow`: base rates in micro-USD per million tokens, plus UTC
+    weekday and hour bands with their own rates, evaluated at the call's UTC hour. DeepSeek's
+    base is its off-peak rate, and one band covers Mon-Fri 01-04 and 06-10 UTC at the peak
+    rate. Chinese public holidays are not modelled; on those days the readout overstates by up
+    to 2x in the peak hours.
+  - The router computes `cost_micro_usd` from the provider-reported `Usage` and the row at the
+    hour the call started. It is `None` when the row has no price or the call reported no usage.
+  - `TransportReceipt` v5 carries `cost_micro_usd: Option<u64>`, bound into the receipt as every
+    other field is, so a replayed answer carries the same cost.
+  - The kit keeps totals per caller and per model in the replay store. They are written in the
+    same transaction that records the result, keyed by UTC calendar month, and a replay never
+    adds again.
+  - `usage_readout.v2` adds rows of `{caller, model, month, calls, cost_micro_usd,
+    calls_without_price}` beside the plan windows. Every admitted caller reads every row, which
+    follows the communal readout ruling `spend-readout-communal`.
+  - Nothing reads a cost or a total to refuse, delay, retry or reorder a request.
+  - There is no family-name price lookup anywhere.
 - **Proof.**
-  - Cost for a fixture usage at a peak and an off-peak instant matches hand arithmetic.
-  - A model with no price row reads as unknown, not zero.
-  - No code path refuses, delays or retries on a cost: `rg` for any comparison against a cost
-    value outside the readout.
+  - The cost for a fixture usage at 02:30 UTC on a Tuesday (peak) and at 12:00 UTC (off-peak)
+    matches hand arithmetic.
+  - A model with no price row reads `None` and counts in `calls_without_price`, not as zero.
+  - Replaying a recorded request leaves the totals unchanged and returns the same cost.
+  - Negative check: `rg` finds no comparison of `cost_micro_usd` or a total outside the readout
+    and the receipt builder. A test with a total far over any figure still admits and executes.
+  - The v5 goldens and schemas are regenerated. A v4 frame gets no answer, as v2 does now.
+- **Finding.** Self records `eureka-body:finding:cut-connector-messages-backend.s1.mb-spend-unbounded`
+  as resolved by the Q4 ruling: the provider's own limit governs. This cut adds visibility only.
 
 ### Cut 6: rename (only if Q2 rules a rename)
 
@@ -429,25 +552,15 @@ messages and README. The ops follow-up is its own pass (see Q2). Proof: `cargo t
 
 ## Open questions
 
-### Q1. The subscription CLI path: cut, keep as a variant, or make it a table entry?
+### Q1. The subscription CLI path. RULED 2026-12-03
 
-The subscription is ending. The CLI path is not a provider: it is the `claude` binary plus
-leases, a plan meter, a handle secret and a binary pin, about 5,400 lines with tests, plus the
-kit's 429-line lease module.
+Operator, relayed by the coordinator: "don't remove the sub route, it's a useful thing for the
+connector to be able to do. Remember, again, we're not just building for our immediate needs.
+That being said 5800 lines is a bit much for that".
 
-- **cut-now.** Cut 0 runs first. The new document is simpler and no transitional sum type is
-  needed. Anthropic stays reachable as a `AnthropicMessages` entry on a key. What we lose:
-  Self-run token leases, the plan meter, and any use of the subscription before it lapses.
-- **variant-until-lapse.** The document becomes `Subscription{..} | Providers{..}`, exclusive
-  per deployment, and is cut when the subscription ends. This keeps the subscription usable,
-  but means two document shapes and two readiness paths during the transition.
-- **table-entry.** A `ClaudeCli` wire inside the table. This forces lease, meter and
-  binary-pin fields into a table that otherwise describes HTTP endpoints. Not recommended.
-- **Recommendation: cut-now (confidence moderate).** The swarm's Self runs and leases are idle
-  since 2026-11-17, and the consumer terms already bar people-facing automation on the
-  subscription. Doctrine says to delete the obsolete authority before adding.
-- **Depends on it:** whether Cut 0 runs, and whether Cut 2's document has one shape or two.
-  The deciding fact is when the subscription ends and whether any lease caller still runs.
+The route stays as an ordinary provider entry: wire `ClaudeCodeCli`, the OAuth token as its
+credential, and its model ids in the table like any other. My recommendation was cut-now, and
+it is overruled. The size concern becomes Cut 0's inventory and question Q8.
 
 ### Q2. Rename `claude-connector`?
 
@@ -484,26 +597,18 @@ kit's 429-line lease module.
   deployment can choose them.
 - **Depends on it:** installer row ids, and Weksa's Ghostlight model config.
 
-### Q4. Spend on keys: readout, governor, or the provider's own word?
+### Q4. Spend on keys. RULED 2026-12-03
 
-The dollar tear-out's premise ("the subscription's own usage is the one meter") is gone on keys.
-Soul's `mb-spend-unbounded` is open.
+Operator, relayed by the coordinator: "on spending, provider's own limit is fine. We want
+connector usage to be visible, but it's up to the caller to monitor quota."
 
-- **provider-governs + readout.** Price rows give an exact per-call cost from provider-reported
-  usage, shown in the usage readout. That figure governs nothing, which honours the tear-out
-  ruling. The governor is the provider's own limit: the DeepSeek balance, the Console spend
-  limit, an OpenAI project budget. Its refusal already maps to `Authentication`. Later, the
-  DeepSeek balance could feed `PlanQuotaSnapshot` as a window, making it the provider's own
-  meter, as the subscription's was.
-- **ledger-governs.** A durable, fail-closed ledger with per-caller ceilings, under the
-  connector-owner rider. This is what the operator tore out after phantom bills and lockouts.
-  It is now exact rather than estimated, but it is still a dollar governor.
-- **none.** No price rows. This contradicts the brief's pricing requirement and leaves the
-  finding open.
-- **Recommendation: provider-governs + readout (moderate).** Close `mb-spend-unbounded` as
-  governed by the provider-side limit. That needs the operator to set a DeepSeek top-up as the
-  bound.
-- **Depends on it:** Cut 5's existence and shape, and the finding's resolution.
+The provider's own limit is the only governor: the DeepSeek balance, the Console spend limit, an
+OpenAI project budget. A refusal from that limit is already typed as `Authentication`. The
+connector makes usage visible and gates nothing on it. Cut 5 carries cost on each receipt from
+the model table's price row at the call's UTC hour, and totals per caller and per model in the
+usage readout. Monitoring quota is the caller's job. `mb-spend-unbounded` closes by this ruling,
+not by a cap. The options not taken: a fail-closed ledger with ceilings (the shape torn out on
+2026-10-31), and no price rows at all.
 
 ### Q5. A model with no schema-constrained output (DeepSeek), when a request carries `output_schema_json`
 
@@ -544,6 +649,34 @@ Soul's `mb-spend-unbounded` is open.
 - **Recommendation: off where allowed (high).** Each row's `unset_effort` writes the wire value
   explicitly, so the degrade is visible in config, not in code.
 - **Depends on it:** the installer's rows and Cut 3's goldens.
+
+### Q8. Do the credential lease and the plan meter stay?
+
+They serve only our own swarm. The lease lends the raw subscription token to a `mind-self@` or
+`mind-persona@` unit, so a Mind can run agentic Claude Code with tools on the shared
+subscription. It identifies the borrower by uid and systemd unit invocation, and it assumes our
+account and unit names. The meter exists only because leased runs burn the plan without
+reporting back. A stranger's subscription route is the connector's own tool-less backend and
+needs neither. Together with the unit lookup and their wiring, they are about 3,700 of the
+route's 8,330 lines. Cut 0 has the line-by-line inventory.
+
+- **a. cut both.** The route keeps the child seam, argv and env, stream, backend, session handle
+  and plan cell: about 5,000 lines with tests. We give up Minds running agentic Claude Code on
+  the shared subscription. Every Self run then needs its own login, its own key, or the
+  tool-less route. We also give up the lease socket's group readout.
+- **b. keep both, rebound to the CLI entry.** Nothing is lost. The route stays about 8,330
+  lines, and the swarm-specific lease rows sit in a config a stranger also reads.
+- **c. move them out.** Leases and the meter become a separate optional crate or binary
+  feature (`lease`) that our deployment enables. The default build is the slim route, and our
+  topology keeps working. The cost: a feature seam through `daemon.rs` and the kit's
+  `service.rs`, and a second build configuration to test.
+- **Recommendation: a (moderate).** No lease caller has run since the swarm ended on
+  2026-11-17, and the subscription is ending. The terms note on people-facing automation also
+  weighs against lending a consumer subscription to Minds. If you expect Minds to run agentic
+  Claude Code on a subscription again, choose c, not b. It keeps strangers' builds slim at the
+  price of one feature seam.
+- **Depends on it:** what Cut 0 deletes, whether Cut 2 carries lease rows, the gamecult-ops
+  `claude-lease` group and `mind-self@`'s lease socket, and the Q2 rename's scope.
 
 ## Considered and not placed on a question
 
