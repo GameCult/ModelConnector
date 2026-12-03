@@ -3,9 +3,10 @@
 //!   claude-connector serve --config PATH.cc
 //!   claude-connector config init PATH.cc --flag value ...
 //!   claude-connector config add-caller PATH.cc --caller-id ID --connection-key-file F ...
-//!   claude-connector config add-lease-caller PATH.cc --lease-user U --caller-id ID ...
+//!   claude-connector config add-lease-holder PATH.cc --lease-user U --caller-id ID --provider P --unit NAME --scope per-caller|per-invocation
 //!   claude-connector config check PATH.cc
 //!   claude-connector ask --caller-id ID --connection-key-file F --model M (--system TEXT | --system-file F) < prompt
+//!   claude-connector lease run --socket PATH [--ttl-secs N] -- PROGRAM [ARGS...]
 //!
 //! `serve` takes its configuration from the typed document alone. The flags of
 //! `config init` exist only to author that document. No message here echoes a
@@ -17,25 +18,30 @@ use std::process::ExitCode;
 
 use claude_connector::ask::{self, AskArgs, AskError};
 use claude_connector::{
-    ClaudeAuth, ClaudeConnectorConfig, ConfigError, LeaseCallerConfig, MIN_SECRET_BYTES, check_ready,
-    load_config, write_config,
+    ClaudeAuth, ClaudeConnectorConfig, ConfigError, LeaseHolderConfig, MIN_SECRET_BYTES,
+    check_ready, load_config, write_config,
 };
-use model_connector::{CallerConfig, LeaseTurn, frame_bytes_for_payload};
+use model_connector::{CallerConfig, LeaseScope, frame_bytes_for_payload};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
-        ["serve", "--config", path] => serve(path),
-        ["config", "init", path, flags @ ..] => init(path, flags),
-        ["config", "add-caller", path, flags @ ..] => add_caller(path, flags),
-        ["config", "add-lease-caller", path, flags @ ..] => add_lease_caller(path, flags),
-        ["config", "check", path] => check(path),
-        ["ask", flags @ ..] => run_ask(flags),
+        ["serve", "--config", path] => serve(path).map(|()| ExitCode::SUCCESS),
+        ["config", "init", path, flags @ ..] => init(path, flags).map(|()| ExitCode::SUCCESS),
+        ["config", "add-caller", path, flags @ ..] => {
+            add_caller(path, flags).map(|()| ExitCode::SUCCESS)
+        }
+        ["config", "add-lease-holder", path, flags @ ..] => {
+            add_lease_holder(path, flags).map(|()| ExitCode::SUCCESS)
+        }
+        ["config", "check", path] => check(path).map(|()| ExitCode::SUCCESS),
+        ["ask", flags @ ..] => run_ask(flags).map(|()| ExitCode::SUCCESS),
+        ["lease", "run", rest @ ..] => run_lease(rest),
         _ => Err(Failure::Usage),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(failure) => {
             eprintln!("claude-connector: {failure}");
             ExitCode::FAILURE
@@ -46,7 +52,7 @@ fn main() -> ExitCode {
 #[derive(Debug, thiserror::Error)]
 enum Failure {
     #[error(
-        "usage: serve --config PATH | config init PATH --flag value ... | config add-caller PATH --flag value ... | config add-lease-caller PATH --flag value ... | config check PATH | ask --caller-id ID --connection-key-file FILE --model MODEL (--system TEXT | --system-file FILE) [--endpoint HOST:PORT] [--effort low|medium|high|max] [--max-output-tokens N] [--timeout-secs N] (prompt on stdin, answer on stdout) (check reads the credentials from the environment it runs in: run it in the unit's environment)"
+        "usage: serve --config PATH | config init PATH --flag value ... | config add-caller PATH --flag value ... | config add-lease-holder PATH --flag value ... | config check PATH | ask --caller-id ID --connection-key-file FILE --model MODEL (--system TEXT | --system-file FILE) [--endpoint HOST:PORT] [--effort low|medium|high|max] [--max-output-tokens N] [--timeout-secs N] | lease run --socket PATH [--ttl-secs N] -- PROGRAM [ARGS...] (prompt on stdin, answer on stdout) (check reads the credentials from the environment it runs in: run it in the unit's environment)"
     )]
     Usage,
     #[error(transparent)]
@@ -59,6 +65,9 @@ enum Failure {
     Flags,
     #[error("{0}")]
     Ask(#[from] AskError),
+    #[cfg(target_os = "linux")]
+    #[error("{0}")]
+    LeaseRun(#[from] claude_connector::lease_run::LeaseRunError),
 }
 
 #[cfg(unix)]
@@ -76,7 +85,7 @@ fn check(path: &str) -> Result<(), Failure> {
     check_ready(&config)?;
     println!("claude connector configuration is valid and ready to serve");
     println!("callers: {}", config.callers.len());
-    println!("lease_callers: {}", config.lease_callers.len());
+    println!("lease_holders: {}", config.lease_holders.len());
     Ok(())
 }
 
@@ -159,7 +168,7 @@ const CALLER: [&str; 5] = [
     "--max-output-tokens",
 ];
 
-const INIT: [&str; 22] = [
+const INIT: [&str; 23] = [
     "--auth",
     "--listen",
     "--replay-store",
@@ -180,11 +189,12 @@ const INIT: [&str; 22] = [
     "--socket-timeout-ms",
     "--lease-socket",
     "--lease-max-ms",
-    "--turn",
-    "--lease-unit-instance",
+    "--provider",
+    "--unit",
+    "--scope",
 ];
 
-const LEASE_CALLER: [&str; 3] = ["--caller-id", "--turn", "--lease-unit-instance"];
+const LEASE_HOLDER: [&str; 4] = ["--caller-id", "--provider", "--unit", "--scope"];
 
 impl Flags {
     fn parse(
@@ -250,12 +260,12 @@ impl Flags {
         }
     }
 
-    /// The kind of turn a leasing account serves: `self` or `persona`.
-    fn turn(&self) -> Result<LeaseTurn, Failure> {
-        match self.text("--turn")?.as_str() {
-            "self" => Ok(LeaseTurn::SelfRun),
-            "persona" => Ok(LeaseTurn::PersonaTurn),
-            _ => Err(Failure::Malformed("--turn")),
+    /// The exclusivity scope a leasing account holds: `per-caller` or `per-invocation`.
+    fn scope(&self) -> Result<LeaseScope, Failure> {
+        match self.text("--scope")?.as_str() {
+            "per-caller" => Ok(LeaseScope::PerCaller),
+            "per-invocation" => Ok(LeaseScope::PerInvocation),
+            _ => Err(Failure::Malformed("--scope")),
         }
     }
 
@@ -364,15 +374,16 @@ fn init(path: &str, args: &[&str]) -> Result<(), Failure> {
         &["--allowed-model", "--lease-user"],
     )?;
     let first = flags.caller()?;
-    let lease_callers = flags
+    let lease_holders = flags
         .list("--lease-user")
         .iter()
         .map(|unix_user| {
-            Ok(LeaseCallerConfig {
+            Ok(LeaseHolderConfig {
                 unix_user: unix_user.clone(),
                 caller_id: first.caller_runtime_id.clone(),
-                turn: flags.turn()?,
-                unit_instance: flags.text("--lease-unit-instance")?,
+                provider: flags.text("--provider")?,
+                unit: flags.text("--unit")?,
+                scope: flags.scope()?,
             })
         })
         .collect::<Result<Vec<_>, Failure>>()?;
@@ -398,7 +409,7 @@ fn init(path: &str, args: &[&str]) -> Result<(), Failure> {
         max_expiry_skew_ms: 300_000,
         callers: vec![first],
         lease_socket: flags.single.get("--lease-socket").map(PathBuf::from),
-        lease_callers,
+        lease_holders,
         lease_max_ms: flags.number_or("--lease-max-ms", 3_600_000)?,
         handle_secret_credential: flags.text("--handle-secret-credential")?,
         auth: flags.auth()?,
@@ -434,18 +445,60 @@ fn add_caller(path: &str, args: &[&str]) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Appends one leasing account to an existing document that lends a token.
-fn add_lease_caller(path: &str, args: &[&str]) -> Result<(), Failure> {
-    let flags = Flags::parse(args, &[&LEASE_CALLER, &["--lease-user"]], &[])?;
+/// Appends one lease holder to an existing document that lends a token.
+fn add_lease_holder(path: &str, args: &[&str]) -> Result<(), Failure> {
+    let flags = Flags::parse(args, &[&LEASE_HOLDER, &["--lease-user"]], &[])?;
     let mut config = load_config(path.as_ref())?;
-    config.lease_callers.push(LeaseCallerConfig {
+    config.lease_holders.push(LeaseHolderConfig {
         unix_user: flags.text("--lease-user")?,
         caller_id: flags.text("--caller-id")?,
-        turn: flags.turn()?,
-        unit_instance: flags.text("--lease-unit-instance")?,
+        provider: flags.text("--provider")?,
+        unit: flags.text("--unit")?,
+        scope: flags.scope()?,
     });
     write_config(path.as_ref(), &config)?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run_lease(args: &[&str]) -> Result<ExitCode, Failure> {
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::Duration;
+
+    use claude_connector::lease_run::{DEFAULT_TTL_SECS, LeaseRunArgs, lease_run};
+
+    let Some(sep) = args.iter().position(|arg| *arg == "--") else {
+        return Err(Failure::Usage);
+    };
+    let (flag_args, cmd_args) = (&args[..sep], &args[sep + 1..]);
+    let Some((&program, program_args)) = cmd_args.split_first() else {
+        return Err(Failure::Usage);
+    };
+    if program.is_empty() {
+        return Err(Failure::Usage);
+    }
+    let flags = Flags::parse(flag_args, &[&["--socket", "--ttl-secs"]], &[])?;
+    let socket = flags.path("--socket")?;
+    let ttl_secs: u64 = flags.number_or("--ttl-secs", DEFAULT_TTL_SECS)?;
+    if ttl_secs == 0 {
+        return Err(Failure::Malformed("--ttl-secs"));
+    }
+    let status = lease_run(&LeaseRunArgs {
+        socket,
+        ttl: Duration::from_secs(ttl_secs),
+        program: program.to_string(),
+        args: program_args.iter().map(|arg| (*arg).to_string()).collect(),
+    })?;
+    let code = status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .unwrap_or(1);
+    Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_lease(_: &[&str]) -> Result<ExitCode, Failure> {
+    Err(Failure::Usage)
 }
 
 #[cfg(all(test, unix))]

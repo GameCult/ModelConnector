@@ -25,9 +25,8 @@ const FIRST_READ_POLL: Duration = Duration::from_millis(50);
 /// own observation: an event that names one window says nothing about the
 /// others.
 ///
-/// It also keeps who is asking: a lease request is the swarm's only sign of
-/// life the connector sees, and the meter reads the plan only while someone
-/// asks.
+/// It also keeps who is asking: a lease request is the connector's sign that a
+/// holder is active, and the meter reads the plan only while someone asks.
 #[derive(Default)]
 pub struct QuotaCell {
     windows: Mutex<BTreeMap<String, PlanQuota>>,

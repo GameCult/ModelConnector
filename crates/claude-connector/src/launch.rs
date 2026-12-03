@@ -19,7 +19,7 @@ use crate::handle::Plan;
 /// environment names that descriptor.
 pub(crate) const TOKEN_FD: i32 = 3;
 /// The variable that tells the CLI which descriptor holds the subscription token.
-const TOKEN_FD_VAR: &str = "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR";
+pub(crate) const TOKEN_FD_VAR: &str = "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR";
 const CHILD_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// The environment of the child: exactly these names and nothing inherited.

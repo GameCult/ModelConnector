@@ -46,6 +46,8 @@ pub trait RunningChild: Send {
 
 #[cfg(unix)]
 pub use unix::StdProcessPort;
+#[cfg(unix)]
+pub(crate) use unix::place_fd;
 
 #[cfg(unix)]
 mod unix {
@@ -77,7 +79,7 @@ mod unix {
 
     /// Makes `source` also descriptor `target`, open across exec. Runs between
     /// fork and exec in the child, so it calls nothing but `dup2` and `fcntl`.
-    fn place_fd(source: RawFd, target: RawFd) -> io::Result<()> {
+    pub(crate) fn place_fd(source: RawFd, target: RawFd) -> io::Result<()> {
         // SAFETY: dup2 and fcntl take integers only and are async-signal-safe.
         unsafe {
             if source == target {

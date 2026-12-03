@@ -1,27 +1,29 @@
-//! A credential lease: a Self run's or a Persona turn's hold on the token the
-//! connector lends. The lease is memory bound to its holder's open connection,
-//! not a record and not a charge: it decides `Busy` while it is held and
-//! nothing else. It ends when its holder lets go (`end_lease`), when the unit
-//! invocation it served ends, or when its expiry passes. Nothing is billed and
-//! nothing is reserved. The only usage-derived refusal is the provider's own
-//! (`ProviderRejected`), repeated with the provider's own expiry.
+//! A credential lease: a holder's hold on the token the connector lends.
+//! The lease is memory bound to its holder's open connection, not a record and
+//! not a charge: it decides `Busy` while it is held and nothing else. It ends
+//! when its holder lets go (`end_lease`), when the unit invocation it served
+//! ends, or when its expiry passes. Nothing is billed and nothing is reserved.
+//! The only usage-derived refusal is the provider's own (`ProviderRejected`),
+//! repeated with the provider's own expiry.
 
 use super::*;
 
 /// The request-id namespace of leases.
 const LEASE_PREFIX: &str = "lease:";
 
-/// What a Persona turn's lease id adds to its invocation id, so a Persona
-/// lease and a Self lease of one caller and one invocation never share an id.
-const PERSONA_SUFFIX: &str = ":persona";
+/// What a per-invocation lease id adds to its invocation id, so a
+/// per-invocation lease and a per-caller lease of one caller and one
+/// invocation never share an id.
+const INVOCATION_SUFFIX: &str = ":invocation";
 
-/// Which kind of turn a lease serves. It is a property of the lease caller's
-/// configured row, never of a request. A caller holds one Self lease at a
-/// time; a Persona turn holds one lease per live invocation, one at a time.
+/// Exclusivity scope of a lease. It is a property of the lease holder's
+/// configured row, never of a request. A `PerCaller` holder keeps one lease open
+/// per caller at a time; a `PerInvocation` holder keeps one lease open per live
+/// unit invocation at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LeaseTurn {
-    SelfRun,
-    PersonaTurn,
+pub enum LeaseScope {
+    PerCaller,
+    PerInvocation,
 }
 
 /// What an admitted lease holds.
@@ -34,8 +36,8 @@ pub struct LeaseGrant {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaseRefusal {
     UnknownCaller,
-    /// A Self run: the caller holds a Self lease now. A Persona turn: this
-    /// invocation holds a lease now.
+    /// `PerCaller`: the caller holds a per-caller lease now. `PerInvocation`:
+    /// this invocation holds a lease now.
     Busy,
     /// The provider is refusing right now and has said until when.
     ProviderRejected,
@@ -49,16 +51,16 @@ pub enum LeaseAdmission {
 
 impl TransportService {
     /// Grants `caller_runtime_id` a lease for the unit invocation
-    /// `invocation_id` until `expires_at_unix_ms`. A Self run's lease is
-    /// `lease:<invocation>` and one is open per caller; a Persona turn's is
-    /// `lease:<invocation>:persona`, one open per invocation; neither blocks
-    /// the other. A lease takes no request slot. `plan` is the backend's plan
-    /// quota as it stands: a provider that is refusing right now refuses the
-    /// lease. A lease past its expiry no longer holds anything.
+    /// `invocation_id` until `expires_at_unix_ms`. A `PerCaller` lease is
+    /// `lease:<invocation>` and one is open per caller; a `PerInvocation` lease
+    /// is `lease:<invocation>:invocation`, one open per invocation; neither
+    /// blocks the other. A lease takes no request slot. `plan` is the backend's
+    /// plan quota as it stands: a provider that is refusing right now refuses
+    /// the lease. A lease past its expiry no longer holds anything.
     pub fn begin_lease(
         &mut self,
         caller_runtime_id: &str,
-        turn: LeaseTurn,
+        scope: LeaseScope,
         invocation_id: &str,
         expires_at_unix_ms: u64,
         now_unix_ms: u64,
@@ -68,9 +70,9 @@ impl TransportService {
             return Ok(LeaseAdmission::Refused(LeaseRefusal::UnknownCaller));
         }
         require_id(invocation_id, "invocation_id")?;
-        let suffix = match turn {
-            LeaseTurn::SelfRun => "",
-            LeaseTurn::PersonaTurn => PERSONA_SUFFIX,
+        let suffix = match scope {
+            LeaseScope::PerCaller => "",
+            LeaseScope::PerInvocation => INVOCATION_SUFFIX,
         };
         let lease_id = format!("{LEASE_PREFIX}{invocation_id}{suffix}");
         if lease_id.len() > MAX_IDENTITY_BYTES {
@@ -82,11 +84,11 @@ impl TransportService {
             caller_runtime_id: caller_runtime_id.to_string(),
             request_id: lease_id.clone(),
         };
-        let busy = match turn {
-            LeaseTurn::SelfRun => self.leases.iter().any(|(held, lease)| {
-                lease.turn == LeaseTurn::SelfRun && held.caller_runtime_id == caller_runtime_id
+        let busy = match scope {
+            LeaseScope::PerCaller => self.leases.iter().any(|(held, lease)| {
+                lease.scope == LeaseScope::PerCaller && held.caller_runtime_id == caller_runtime_id
             }),
-            LeaseTurn::PersonaTurn => self.leases.contains_key(&identity),
+            LeaseScope::PerInvocation => self.leases.contains_key(&identity),
         };
         if busy {
             return Ok(LeaseAdmission::Refused(LeaseRefusal::Busy));
@@ -97,7 +99,7 @@ impl TransportService {
         self.leases.insert(
             identity,
             LiveLease {
-                turn,
+                scope,
                 expires_at_unix_ms,
             },
         );
@@ -155,17 +157,17 @@ mod tests {
 
     fn lease_in(
         service: &mut TransportService,
-        turn: LeaseTurn,
+        scope: LeaseScope,
         run: &str,
         plan: &PlanQuotaSnapshot,
     ) -> LeaseAdmission {
         service
-            .begin_lease(CALLER, turn, run, NOW + 60_000, NOW, plan)
+            .begin_lease(CALLER, scope, run, NOW + 60_000, NOW, plan)
             .unwrap()
     }
 
     fn lease(service: &mut TransportService, run: &str) -> LeaseAdmission {
-        lease_in(service, LeaseTurn::SelfRun, run, &none())
+        lease_in(service, LeaseScope::PerCaller, run, &none())
     }
 
     fn granted(admission: LeaseAdmission) -> LeaseGrant {
@@ -186,7 +188,7 @@ mod tests {
     }
 
     #[test]
-    fn a_caller_holds_one_self_lease_at_a_time() {
+    fn a_per_caller_holder_holds_one_lease_at_a_time() {
         let store = TestStore::new();
         let mut service = open(&store);
         granted(lease(&mut service, "run-1"));
@@ -223,14 +225,14 @@ mod tests {
         let mut service = open(&store);
         granted(
             service
-                .begin_lease(CALLER, LeaseTurn::SelfRun, "run-1", NOW + 10, NOW, &none())
+                .begin_lease(CALLER, LeaseScope::PerCaller, "run-1", NOW + 10, NOW, &none())
                 .unwrap(),
         );
         assert_eq!(
             service
                 .begin_lease(
                     CALLER,
-                    LeaseTurn::SelfRun,
+                    LeaseScope::PerCaller,
                     "run-2",
                     NOW + 99,
                     NOW + 9,
@@ -244,7 +246,7 @@ mod tests {
             service
                 .begin_lease(
                     CALLER,
-                    LeaseTurn::SelfRun,
+                    LeaseScope::PerCaller,
                     "run-2",
                     NOW + 99,
                     NOW + 10,
@@ -262,7 +264,7 @@ mod tests {
             service
                 .begin_lease(
                     "stranger",
-                    LeaseTurn::SelfRun,
+                    LeaseScope::PerCaller,
                     "run-1",
                     NOW + 1,
                     NOW,
@@ -274,22 +276,22 @@ mod tests {
     }
 
     #[test]
-    fn a_persona_holds_one_lease_per_invocation_and_never_blocks_the_self_lease() {
+    fn a_per_invocation_holder_holds_one_lease_per_invocation_and_never_blocks_per_caller() {
         let store = TestStore::new();
         let mut service = open(&store);
-        let persona = |service: &mut TransportService, run: &str| {
-            lease_in(service, LeaseTurn::PersonaTurn, run, &none())
+        let per_invocation = |service: &mut TransportService, run: &str| {
+            lease_in(service, LeaseScope::PerInvocation, run, &none())
         };
-        let first = granted(persona(&mut service, "turn-1"));
-        assert_eq!(first.lease_id, "lease:turn-1:persona");
+        let first = granted(per_invocation(&mut service, "turn-1"));
+        assert_eq!(first.lease_id, "lease:turn-1:invocation");
         assert_eq!(
-            persona(&mut service, "turn-1"),
+            per_invocation(&mut service, "turn-1"),
             LeaseAdmission::Refused(LeaseRefusal::Busy)
         );
-        granted(persona(&mut service, "turn-2"));
+        granted(per_invocation(&mut service, "turn-2"));
         granted(lease(&mut service, "turn-1"));
         service.end_lease(CALLER, &first.lease_id);
-        granted(persona(&mut service, "turn-1"));
+        granted(per_invocation(&mut service, "turn-1"));
     }
 
     #[test]
@@ -298,7 +300,7 @@ mod tests {
         let mut service = open(&store);
         let rejected = window(1_000, "rejected", NOW + 5_000);
         assert_eq!(
-            lease_in(&mut service, LeaseTurn::SelfRun, "run-1", &rejected),
+            lease_in(&mut service, LeaseScope::PerCaller, "run-1", &rejected),
             LeaseAdmission::Refused(LeaseRefusal::ProviderRejected)
         );
         let call = |service: &mut TransportService, now: u64, plan: &PlanQuotaSnapshot| {
@@ -338,7 +340,7 @@ mod tests {
             service
                 .begin_lease(
                     CALLER,
-                    LeaseTurn::SelfRun,
+                    LeaseScope::PerCaller,
                     "run-1",
                     NOW + 9_000,
                     NOW + 5_000,
@@ -354,11 +356,11 @@ mod tests {
         let store = TestStore::new();
         let mut service = open(&store);
         let full = window(999, "allowed", NOW + 5_000);
-        granted(lease_in(&mut service, LeaseTurn::SelfRun, "run-1", &full));
+        granted(lease_in(&mut service, LeaseScope::PerCaller, "run-1", &full));
         let warned = window(1_000, "allowed_warning", NOW + 5_000);
         granted(lease_in(
             &mut service,
-            LeaseTurn::PersonaTurn,
+            LeaseScope::PerInvocation,
             "turn-1",
             &warned,
         ));
@@ -371,30 +373,37 @@ mod tests {
         let longest = "r".repeat(MAX_IDENTITY_BYTES - LEASE_PREFIX.len());
         let grant = granted(lease(&mut service, &longest));
         assert_eq!(grant.lease_id.len(), MAX_IDENTITY_BYTES);
-        assert!(lease_try(&mut service, LeaseTurn::SelfRun, &format!("{longest}r")).is_err());
+        assert!(lease_try(&mut service, LeaseScope::PerCaller, &format!("{longest}r")).is_err());
     }
 
     #[test]
-    fn a_persona_invocation_id_leaves_room_for_its_suffix() {
+    fn a_per_invocation_id_leaves_room_for_its_suffix() {
         let store = TestStore::new();
         let mut service = open(&store);
-        let longest = "r".repeat(MAX_IDENTITY_BYTES - LEASE_PREFIX.len() - PERSONA_SUFFIX.len());
+        let longest = "r".repeat(MAX_IDENTITY_BYTES - LEASE_PREFIX.len() - INVOCATION_SUFFIX.len());
         let grant = granted(lease_in(
             &mut service,
-            LeaseTurn::PersonaTurn,
+            LeaseScope::PerInvocation,
             &longest,
             &none(),
         ));
         assert_eq!(grant.lease_id.len(), MAX_IDENTITY_BYTES);
-        assert!(lease_try(&mut service, LeaseTurn::PersonaTurn, &format!("{longest}r")).is_err());
+        assert!(
+            lease_try(
+                &mut service,
+                LeaseScope::PerInvocation,
+                &format!("{longest}r")
+            )
+            .is_err()
+        );
     }
 
     fn lease_try(
         service: &mut TransportService,
-        turn: LeaseTurn,
+        scope: LeaseScope,
         run: &str,
     ) -> Result<LeaseAdmission, ServiceError> {
-        service.begin_lease(CALLER, turn, run, NOW + 60_000, NOW, &none())
+        service.begin_lease(CALLER, scope, run, NOW + 60_000, NOW, &none())
     }
 
     #[test]
@@ -421,7 +430,7 @@ mod tests {
         // And a call in flight does not make the caller busy for a lease.
         granted(lease_in(
             &mut service,
-            LeaseTurn::PersonaTurn,
+            LeaseScope::PerInvocation,
             "turn-1",
             &none(),
         ));

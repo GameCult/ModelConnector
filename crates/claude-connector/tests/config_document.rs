@@ -8,10 +8,10 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use claude_connector::{
-    ClaudeAuth, ClaudeConnectorConfig, ConfigError, LeaseCallerConfig, load_config, write_config,
+    ClaudeAuth, ClaudeConnectorConfig, ConfigError, LeaseHolderConfig, load_config, write_config,
 };
 use cultcache_rs::{CultCache, DatabaseEntry, SingleFileMessagePackBackingStore};
-use model_connector::{CallerConfig, LeaseTurn};
+use model_connector::{CallerConfig, LeaseScope};
 
 const OPUS: &str = "claude-opus-5-1";
 const HAIKU: &str = "claude-haiku-5-5";
@@ -72,11 +72,12 @@ fn valid() -> ClaudeConnectorConfig {
             max_output_tokens: 32_768,
         }],
         lease_socket: Some("/run/claude-connector/lease.sock".into()),
-        lease_callers: vec![LeaseCallerConfig {
-            unix_user: "mind-eureka-self".to_string(),
+        lease_holders: vec![LeaseHolderConfig {
+            unix_user: "agent-alice".to_string(),
             caller_id: "persona-a-caller".to_string(),
-            turn: LeaseTurn::SelfRun,
-            unit_instance: "eureka".to_string(),
+            provider: "claude-code".to_string(),
+            unit: "agent@alice.service".to_string(),
+            scope: LeaseScope::PerCaller,
         }],
         lease_max_ms: 3_600_000,
     }
@@ -183,24 +184,52 @@ fn caller_bounds_are_required_nonzero() {
 }
 
 #[test]
-fn a_lease_caller_names_a_configured_caller_and_a_socket_exists_exactly_when_it_leases() {
+fn a_lease_holder_names_a_configured_caller_and_valid_unit_and_provider() {
     let mut stranger = valid();
-    stranger.lease_callers[0].caller_id = "nobody".to_string();
-    assert_eq!(refused(&stranger), "lease_callers");
+    stranger.lease_holders[0].caller_id = "nobody".to_string();
+    assert_eq!(refused(&stranger), "lease_holders");
 
-    let mut no_callers = valid();
-    no_callers.lease_callers.clear();
-    assert_eq!(refused(&no_callers), "lease_callers");
+    let mut no_holders = valid();
+    no_holders.lease_holders.clear();
+    assert_eq!(refused(&no_holders), "lease_holders");
 
     let mut no_socket = valid();
     no_socket.lease_socket = None;
-    assert_eq!(refused(&no_socket), "lease_callers");
-    no_socket.lease_callers.clear();
+    assert_eq!(refused(&no_socket), "lease_holders");
+    no_socket.lease_holders.clear();
     assert!(no_socket.validate().is_ok());
 
     let mut twice = valid();
-    twice.lease_callers.push(twice.lease_callers[0].clone());
-    assert_eq!(refused(&twice), "lease_callers");
+    twice.lease_holders.push(twice.lease_holders[0].clone());
+    assert_eq!(refused(&twice), "lease_holders");
+
+    let mut plain_unit = valid();
+    plain_unit.lease_holders[0].unit = "worker.service".to_string();
+    assert!(plain_unit.validate().is_ok());
+
+    let mut instanced_unit = valid();
+    instanced_unit.lease_holders[0].unit = "agent@alice.service".to_string();
+    instanced_unit.lease_holders[0].scope = LeaseScope::PerInvocation;
+    assert!(instanced_unit.validate().is_ok());
+
+    for bad_unit in [
+        "agent@.service",
+        "@a.service",
+        "a@b@c.service",
+        ".service",
+        "agent",
+        "a/b.service",
+        "a..b.service",
+        "a b.service",
+    ] {
+        let mut bad = valid();
+        bad.lease_holders[0].unit = bad_unit.to_string();
+        assert_eq!(refused(&bad), "lease_holders", "{bad_unit:?}");
+    }
+
+    let mut bad_provider = valid();
+    bad_provider.lease_holders[0].provider = "deepseek".to_string();
+    assert_eq!(refused(&bad_provider), "lease_holders");
 }
 
 fn run(args: &[&str]) -> Output {
@@ -266,7 +295,7 @@ fn config_init_writes_the_flags_into_the_document() {
     let config = load_config(&scratch.path("connector.cc")).unwrap();
     assert_eq!(config.callers[0].allowed_models, [HAIKU]);
     assert_eq!(config.claude_binary_sha256, [0xab; 32]);
-    assert!(config.lease_callers.is_empty());
+    assert!(config.lease_holders.is_empty());
 }
 
 #[test]
@@ -304,7 +333,7 @@ fn the_auth_choice_round_trips() {
     let keyed = ClaudeConnectorConfig {
         auth: ClaudeAuth::ApiKey,
         lease_socket: None,
-        lease_callers: vec![],
+        lease_holders: vec![],
         ..valid()
     };
     write_config(&path, &keyed).unwrap();
@@ -354,7 +383,7 @@ struct BeforeAuth {
     #[cultcache(key = 19)]
     lease_socket: Option<PathBuf>,
     #[cultcache(key = 20)]
-    lease_callers: Vec<LeaseCallerConfig>,
+    lease_holders: Vec<LeaseHolderConfig>,
     #[cultcache(key = 21)]
     lease_max_ms: u64,
     #[cultcache(key = 22)]
@@ -395,7 +424,7 @@ fn a_document_from_before_the_auth_field_is_refused_until_it_is_authored_again()
                     max_expiry_skew_ms: now.max_expiry_skew_ms,
                     callers: now.callers.clone(),
                     lease_socket: now.lease_socket.clone(),
-                    lease_callers: now.lease_callers.clone(),
+                    lease_holders: now.lease_holders.clone(),
                     lease_max_ms: now.lease_max_ms,
                     handle_secret_credential: now.handle_secret_credential.clone(),
                 },
@@ -432,7 +461,7 @@ fn keyed_with_a_lease() -> ClaudeConnectorConfig {
 fn a_key_is_never_lent_so_no_lease_socket_or_row_may_accompany_it() {
     assert_eq!(refused(&keyed_with_a_lease()), "auth");
     let socket_only = ClaudeConnectorConfig {
-        lease_callers: vec![],
+        lease_holders: vec![],
         ..keyed_with_a_lease()
     };
     assert_eq!(refused(&socket_only), "auth");
@@ -441,12 +470,12 @@ fn a_key_is_never_lent_so_no_lease_socket_or_row_may_accompany_it() {
         ..keyed_with_a_lease()
     };
     assert_eq!(refused(&rows_only), "auth");
-    let personas_only = ClaudeConnectorConfig {
+    let callers_only = ClaudeConnectorConfig {
         lease_socket: None,
-        lease_callers: vec![],
+        lease_holders: vec![],
         ..keyed_with_a_lease()
     };
-    assert!(personas_only.validate().is_ok());
+    assert!(callers_only.validate().is_ok());
     let scratch = Scratch::new();
     assert!(write_config(&scratch.path("keyed.cc"), &keyed_with_a_lease()).is_err());
 }
@@ -457,11 +486,13 @@ fn config_init_refuses_a_key_with_a_lease_and_accepts_it_without() {
         "--lease-socket",
         "/run/claude-connector/lease.sock",
         "--lease-user",
-        "mind-a-self",
-        "--turn",
-        "self",
-        "--lease-unit-instance",
-        "a",
+        "agent-a",
+        "--provider",
+        "claude-code",
+        "--unit",
+        "agent@a.service",
+        "--scope",
+        "per-caller",
     ];
     let scratch = Scratch::new();
     let leased = init(&scratch, &init_flags(&scratch, &[&["--auth", "api-key"], &lease[..]].concat()));
@@ -470,6 +501,120 @@ fn config_init_refuses_a_key_with_a_lease_and_accepts_it_without() {
     let scratch = Scratch::new();
     let bare = init(&scratch, &init_flags(&scratch, &["--auth", "api-key"]));
     assert!(bare.status.success(), "{bare:?}");
+}
+
+#[test]
+fn add_lease_holder_and_unit_validation() {
+    let scratch = Scratch::new();
+    let config_path = scratch.path("connector.cc");
+    let made = init(
+        &scratch,
+        &init_flags(
+            &scratch,
+            &[
+                "--lease-socket",
+                "/run/claude-connector/lease.sock",
+                "--lease-user",
+                "agent-a",
+                "--provider",
+                "claude-code",
+                "--unit",
+                "worker.service",
+                "--scope",
+                "per-caller",
+            ],
+        ),
+    );
+    assert!(made.status.success(), "{made:?}");
+    let p = config_path.to_str().unwrap();
+
+    let added = run(&[
+        "config",
+        "add-lease-holder",
+        p,
+        "--lease-user",
+        "agent-b",
+        "--caller-id",
+        "persona-a-caller",
+        "--provider",
+        "claude-code",
+        "--unit",
+        "agent@b.service",
+        "--scope",
+        "per-invocation",
+    ]);
+    assert!(added.status.success(), "{added:?}");
+    let config = load_config(&config_path).unwrap();
+    assert_eq!(config.lease_holders.len(), 2);
+    assert_eq!(config.lease_holders[0].unit, "worker.service");
+    assert_eq!(config.lease_holders[0].scope, LeaseScope::PerCaller);
+    assert_eq!(config.lease_holders[1].unit, "agent@b.service");
+    assert_eq!(config.lease_holders[1].scope, LeaseScope::PerInvocation);
+
+    for bad_args in [
+        vec![
+            "config",
+            "add-lease-holder",
+            p,
+            "--lease-user",
+            "agent-c",
+            "--caller-id",
+            "persona-a-caller",
+            "--provider",
+            "claude-code",
+            "--unit",
+            "agent@.service",
+            "--scope",
+            "per-caller",
+        ],
+        vec![
+            "config",
+            "add-lease-holder",
+            p,
+            "--lease-user",
+            "agent-c",
+            "--caller-id",
+            "persona-a-caller",
+            "--provider",
+            "other",
+            "--unit",
+            "agent@c.service",
+            "--scope",
+            "per-caller",
+        ],
+        vec![
+            "config",
+            "add-lease-holder",
+            p,
+            "--lease-user",
+            "agent-c",
+            "--caller-id",
+            "persona-a-caller",
+            "--provider",
+            "claude-code",
+            "--unit",
+            "agent@c.service",
+            "--scope",
+            "invalid",
+        ],
+        vec![
+            "config",
+            concat!("add-lease-", "caller"),
+            p,
+            "--lease-user",
+            "agent-c",
+            "--caller-id",
+            "persona-a-caller",
+            "--turn",
+            "self",
+            "--lease-unit-instance",
+            "c",
+        ],
+    ] {
+        let out = run(&bad_args);
+        assert!(!out.status.success(), "{bad_args:?} unexpectedly succeeded");
+    }
+    assert_eq!(load_config(&config_path).unwrap().lease_holders.len(), 2);
 }
 
 #[test]

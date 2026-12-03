@@ -11,6 +11,8 @@ mod handle;
 mod launch;
 #[cfg(target_os = "linux")]
 mod lease;
+#[cfg(target_os = "linux")]
+pub mod lease_run;
 mod messages;
 mod meter;
 mod process;
@@ -22,7 +24,7 @@ mod unit;
 pub use backend::{ClaudeCodeBackend, CredentialTokenSource, StderrSink, TokenSource};
 pub use config::{ClaudeAuth, ClaudeCodeConfig, ClaudeCodeLimits};
 pub use daemon::{
-    ClaudeConnectorConfig, ConfigError, LeaseCallerConfig, check_ready, load_config, write_config,
+    ClaudeConnectorConfig, ConfigError, LeaseHolderConfig, check_ready, load_config, write_config,
 };
 #[cfg(unix)]
 pub use daemon::{check_prompt_dir, serve_config};
@@ -31,7 +33,7 @@ pub use handle::{FsSessionStore, MIN_SECRET_BYTES, SessionStore};
 pub use launch::ChildEnv;
 #[cfg(target_os = "linux")]
 pub use lease::{
-    LeaseCaller, LeaseGranted, LeaseLimits, LeaseMessage, LeaseRefusalKind, LeaseRefused,
+    LeaseGranted, LeaseHolder, LeaseLimits, LeaseMessage, LeaseRefusalKind, LeaseRefused,
     LeaseRequest, LeaseUsageReadoutRequest, MAX_LEASE_FRAME_BYTES, PeerCredentials, PeerUnit,
     PeerUnits, decode_frame, encode_frame, peer_credentials, serve_leases, user_uid,
 };

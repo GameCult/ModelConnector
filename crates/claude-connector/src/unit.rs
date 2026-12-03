@@ -141,17 +141,16 @@ mod tests {
 
     #[test]
     fn a_service_unit_is_the_last_cgroup_component() {
-        let service = "0::/system.slice/system-mind\\x2dself.slice/mind-self@huginn.service\n";
+        let service = "0::/system.slice/system-agent\\x2dpool.slice/agent@alice.service\n";
         assert_eq!(
             unit_of_cgroup(service).as_deref(),
-            Some("mind-self@huginn.service")
+            Some("agent@alice.service")
         );
         // Several hierarchies listed: the unified one decides.
-        let hybrid = "12:cpu:/foo\n0::/system.slice/mind-self@a.service\n";
-        assert_eq!(
-            unit_of_cgroup(hybrid).as_deref(),
-            Some("mind-self@a.service")
-        );
+        let hybrid = "12:cpu:/foo\n0::/system.slice/agent@a.service\n";
+        assert_eq!(unit_of_cgroup(hybrid).as_deref(), Some("agent@a.service"));
+        let plain = "0::/system.slice/other.service\n";
+        assert_eq!(unit_of_cgroup(plain).as_deref(), Some("other.service"));
     }
 
     #[test]
@@ -160,7 +159,7 @@ mod tests {
             "0::/\n",
             "0::/user.slice/user-1000.slice/session-3.scope\n",
             "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.service/child\n",
-            "0::/system.slice/mind-self@huginn.service/sub\n",
+            "0::/system.slice/agent@alice.service/sub\n",
             "0::/system.slice/.service\n",
             "1:name=systemd:/system.slice/a.service\n",
             "",
@@ -188,7 +187,7 @@ mod tests {
     }
 
     const ID: &str = "0123456789abcdef0123456789abcdef";
-    const UNIT: &str = "mind-self@eureka.service";
+    const UNIT: &str = "worker@node.service";
 
     /// A fake `/proc` with one process in `cgroup`, and a fake `systemctl`
     /// that records its arguments, runs `side_effect`, and exits `status`

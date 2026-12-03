@@ -1,23 +1,22 @@
-//! The Self-run credential lease. The connector is the only holder of the
-//! subscription token and the one owner of Self-run admission (rulings
-//! self-runs-through-connector and self-run-credential-lease). A Self run asks
+//! The credential lease. The connector is the only holder of the
+//! subscription token and the one owner of lease admission. A holder asks
 //! over a unix socket for a lease. The connector decides who may ask (the
 //! peer's uid, and the systemd unit invocation its process runs in), and hands
 //! back one pipe fd that holds the token, with the plan's usage windows. The
 //! lease lasts while the holder keeps the socket open: it ends when the holder
 //! closes it, when its unit invocation ends, or when its expiry passes. Nothing
 //! is reserved and nothing is billed; the only usage-derived refusal is the
-//! provider's own, repeated until its own reset. Nothing the run says about
+//! provider's own, repeated until its own reset. Nothing the holder says about
 //! itself decides who it is or what the plan allows.
 //!
 //! The same socket also answers a usage readout to any peer that can reach it
 //! (the claude-lease group): no lease, no caller check, no token read and no
-//! wake of the meter. Usage is state every Mind reads.
+//! wake of the meter. Usage is state every peer with socket access reads.
 //!
 //! The token exists in this process only as the value the token source returns
 //! and in the pipe. It is not in an environment, an argument, a file, a log or
-//! a reply frame. The connector spawns nothing here: the Self run's `claude`
-//! stays in the Self run's own unit.
+//! a reply frame. The connector spawns nothing here: the holder's `claude`
+//! stays in the holder's own unit.
 
 use std::ffi::CString;
 use std::io::{self, Read, Write};
@@ -31,7 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use model_connector::{
-    LeaseAdmission, LeaseGrant, LeaseRefusal, LeaseTurn, PlanQuota, TransportService, UsageReadout,
+    LeaseAdmission, LeaseGrant, LeaseRefusal, LeaseScope, PlanQuota, TransportService, UsageReadout,
 };
 use serde::{Deserialize, Serialize};
 
@@ -173,28 +172,16 @@ fn read_message(stream: &mut impl Bounded, deadline: Instant) -> io::Result<Leas
 /// The most a pipe takes in one atomic write.
 const PIPE_BUF: usize = 4096;
 
-/// A unix account allowed to lease, the unit its process must run in (the
-/// Self or the Persona unit of its instance, by `turn`), and the
-/// caller whose name its leases carry.
+/// A unix account allowed to lease, the configured systemd unit its process
+/// must run in, the provider it leases for, its exclusivity scope, and the
+/// configured caller whose name its leases carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LeaseCaller {
+pub struct LeaseHolder {
     pub uid: u32,
     pub caller_id: String,
-    /// Which kind of turn this account leases for; it picks the unit.
-    pub turn: LeaseTurn,
-    /// The `<instance>` of `mind-self@<instance>.service` or
-    /// `mind-persona@<instance>.service`.
-    pub unit_instance: String,
-}
-
-impl LeaseCaller {
-    /// The one unit a lease to this caller may be requested from.
-    pub fn unit(&self) -> String {
-        match self.turn {
-            LeaseTurn::SelfRun => format!("mind-self@{}.service", self.unit_instance),
-            LeaseTurn::PersonaTurn => format!("mind-persona@{}.service", self.unit_instance),
-        }
-    }
+    pub provider: String,
+    pub unit: String,
+    pub scope: LeaseScope,
 }
 
 /// The systemd unit invocation a process runs in.
@@ -389,7 +376,7 @@ impl Drop for Permit {
 }
 
 struct Lender {
-    callers: Vec<LeaseCaller>,
+    holders: Vec<LeaseHolder>,
     limits: LeaseLimits,
     service: Arc<Mutex<TransportService>>,
     quota: Arc<QuotaCell>,
@@ -410,14 +397,13 @@ const READOUT_CONNECTIONS: usize = 4;
 /// one usage readout. A lease: request, then grant or refusal, then (after a
 /// grant) the hold. A readout: request, then one frame, then close; its reach
 /// is the socket's group, and it reads the plan's windows without waking the
-/// meter. A caller is
-/// the account whose uid the kernel reports for the connection, and only a
-/// process in that caller's unit may lease, once per unit invocation for a Self
-/// run and once per turn for a Persona; no
-/// field of any message names either.
+/// meter. A holder is the account whose uid the kernel reports for the
+/// connection, and only a process in that holder's configured unit may lease,
+/// once per caller for `PerCaller` and once per unit invocation for
+/// `PerInvocation`; no field of any message names either.
 pub fn serve_leases(
     listener: &UnixListener,
-    callers: Vec<LeaseCaller>,
+    holders: Vec<LeaseHolder>,
     limits: LeaseLimits,
     service: Arc<Mutex<TransportService>>,
     quota: Arc<QuotaCell>,
@@ -425,7 +411,7 @@ pub fn serve_leases(
     units: Arc<dyn PeerUnits>,
 ) -> io::Result<()> {
     let lender = Arc::new(Lender {
-        callers,
+        holders,
         limits,
         service,
         quota,
@@ -487,7 +473,7 @@ impl Lender {
         peer: PeerCredentials,
         request: LeaseRequest,
     ) -> io::Result<()> {
-        let Some(caller) = self.callers.iter().find(|caller| caller.uid == peer.uid) else {
+        let Some(holder) = self.holders.iter().find(|holder| holder.uid == peer.uid) else {
             return refuse(
                 &mut stream,
                 LeaseRefusalKind::UnknownCaller,
@@ -499,13 +485,13 @@ impl Lender {
         let Some(invocation) = peer
             .process
             .as_ref()
-            .and_then(|process| self.units.invocation_in(process.as_fd(), &caller.unit()))
-            .filter(|found| found.unit == caller.unit())
+            .and_then(|process| self.units.invocation_in(process.as_fd(), &holder.unit))
+            .filter(|found| found.unit == holder.unit)
         else {
             return refuse(
                 &mut stream,
                 LeaseRefusalKind::UnknownCaller,
-                "this process is not in the Self unit",
+                "this process is not in the configured unit",
             );
         };
         let now = unix_ms();
@@ -522,7 +508,7 @@ impl Lender {
         // plan the refusal reads is the one this process last observed, but a
         // cell with no weekly reading (a restart empties it) gets the meter's
         // first read, bounded, before the lease is lent "unobserved" for its
-        // whole life. The request is the swarm's sign of life, however it
+        // whole life. The request is the holder's sign of life, however it
         // ends: the meter reads while one is held or lately asked for.
         let _asking = self.quota.asking();
         let plan = self.quota.snapshot_with_week(FIRST_READ_WAIT);
@@ -532,8 +518,8 @@ impl Lender {
             .lock()
             .map_err(|_| io::Error::other("service lock"))?
             .begin_lease(
-                &caller.caller_id,
-                caller.turn,
+                &holder.caller_id,
+                holder.scope,
                 &invocation.invocation_id,
                 request.expires_at_unix_ms,
                 now,
@@ -562,7 +548,7 @@ impl Lender {
         };
         self.hold(
             stream,
-            caller,
+            holder,
             &grant,
             &invocation,
             peer.process,
@@ -579,7 +565,7 @@ impl Lender {
     fn hold(
         &self,
         mut stream: UnixStream,
-        caller: &LeaseCaller,
+        holder: &LeaseHolder,
         grant: &LeaseGrant,
         invocation: &PeerUnit,
         process: Option<OwnedFd>,
@@ -588,7 +574,7 @@ impl Lender {
     ) -> io::Result<()> {
         let held = self.keep(
             &mut stream,
-            caller,
+            holder,
             grant,
             invocation,
             process.as_ref(),
@@ -598,7 +584,7 @@ impl Lender {
         self.service
             .lock()
             .map_err(|_| io::Error::other("service lock"))?
-            .end_lease(&caller.caller_id, &grant.lease_id);
+            .end_lease(&holder.caller_id, &grant.lease_id);
         held
     }
 
@@ -607,7 +593,7 @@ impl Lender {
     fn keep(
         &self,
         stream: &mut UnixStream,
-        caller: &LeaseCaller,
+        holder: &LeaseHolder,
         grant: &LeaseGrant,
         invocation: &PeerUnit,
         process: Option<&OwnedFd>,
@@ -651,7 +637,7 @@ impl Lender {
                 Err(_) => return Ok(()),
             }
             let still = process
-                .and_then(|process| self.units.invocation_in(process.as_fd(), &caller.unit()))
+                .and_then(|process| self.units.invocation_in(process.as_fd(), &holder.unit))
                 .is_some_and(|found| found == *invocation);
             if !still {
                 return Ok(());
@@ -723,7 +709,7 @@ mod tests {
             .unwrap(),
         ));
         let lender = Lender {
-            callers: Vec::new(),
+            holders: Vec::new(),
             limits: LeaseLimits {
                 socket_timeout: Duration::from_secs(2),
                 max_lease_ms: 3_600_000,
@@ -747,7 +733,7 @@ mod tests {
         thread::spawn(move || {
             let _ = serve_leases(
                 &listener,
-                lender.callers,
+                lender.holders,
                 lender.limits,
                 service,
                 quota,

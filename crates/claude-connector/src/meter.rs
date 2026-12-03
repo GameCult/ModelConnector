@@ -1,19 +1,18 @@
-//! The meter: keeps the plan's weekly reading fresh while the swarm is
+//! The meter: keeps the plan's weekly reading fresh while lease holders are
 //! working. The subscription reports its windows only inside the CLI's
-//! `rate_limit_event`, on a call the CLI makes, and Personas make theirs under
-//! leases that report nothing back. So when the `seven_day` reading in the
-//! [`QuotaCell`] is `STALE` old, the meter makes the smallest real call
+//! `rate_limit_event`, on a call the CLI makes, and lease holders make theirs
+//! under leases that report nothing back. So when the `seven_day` reading in
+//! the [`QuotaCell`] is `STALE` old, the meter makes the smallest real call
 //! through the backend's own path (one `claude -p` on the cheapest model with
 //! a trivial prompt) and the stream fills the cell exactly as it does for any
 //! call. The meter holds no credential, speaks no protocol and writes nothing
 //! itself.
 //!
 //! The meter is driven by the connector's own lease state. It reads only
-//! while a lease is held or one was asked for less than `STALE` ago: a held
-//! swarm brake stops the units, they ask for nothing, and a braked or quiet
-//! swarm spends nothing. A call that fails, or completes without refreshing
-//! the reading, is not retried at the staleness period: the wait doubles per
-//! consecutive miss, up to `CEILING`.
+//! while a lease is held or one was asked for less than `STALE` ago: an idle
+//! deployment asks for nothing, and idle lease holders spend nothing. A call
+//! that fails, or completes without refreshing the reading, is not retried at
+//! the staleness period: the wait doubles per consecutive miss, up to `CEILING`.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -289,7 +288,7 @@ mod tests {
         made: Arc<AtomicUsize>,
         script: Arc<Mutex<Script>>,
         log: Arc<Mutex<Vec<String>>>,
-        /// The lease the swarm holds until a test lets go of it.
+        /// The lease held until a test lets go of it.
         lease: Option<Asking>,
     }
 
@@ -382,7 +381,7 @@ mod tests {
     }
 
     #[test]
-    fn a_swarm_that_asks_for_nothing_spends_nothing_however_stale_the_reading() {
+    fn no_lease_requests_spends_nothing_however_stale_the_reading() {
         let mut rig = rig();
         drop(rig.lease.take());
         for step in 0..10 {

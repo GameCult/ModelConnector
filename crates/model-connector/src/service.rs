@@ -110,10 +110,10 @@ pub(crate) fn provider_rejects(plan: &PlanQuotaSnapshot, now_unix_ms: u64) -> bo
         .any(|window| window.status == REJECTED && window.resets_at_unix_ms > now_unix_ms)
 }
 
-/// A Self run's or Persona turn's credential lease while its holder keeps it.
+/// A credential lease while its holder keeps it.
 #[derive(Debug, Clone, Copy)]
 struct LiveLease {
-    turn: LeaseTurn,
+    scope: LeaseScope,
     expires_at_unix_ms: u64,
 }
 
@@ -779,7 +779,7 @@ fn replay_store_error(error: impl std::fmt::Display) -> ServiceError {
 }
 
 mod lease;
-pub use lease::{LeaseAdmission, LeaseGrant, LeaseRefusal, LeaseTurn};
+pub use lease::{LeaseAdmission, LeaseGrant, LeaseRefusal, LeaseScope};
 
 fn contract_refusal(error: &ContractError) -> Refusal {
     match error {

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use cultcache_rs::{CultCache, DatabaseEntry, SingleFileMessagePackBackingStore};
 use model_connector::{
-    CallerAdmission, CallerConfig, LeaseTurn, MIN_PAYLOAD_BYTES, ProviderBackend, ServeError,
+    CallerAdmission, CallerConfig, LeaseScope, MIN_PAYLOAD_BYTES, ProviderBackend, ServeError,
     ServeLimits, ServiceError, TransportService, load_admissions, serve_service,
 };
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,7 @@ use thiserror::Error;
 
 use crate::backend::readiness;
 #[cfg(target_os = "linux")]
-use crate::lease::{LeaseCaller, LeaseLimits, serve_leases, user_uid};
+use crate::lease::{LeaseHolder, LeaseLimits, serve_leases, user_uid};
 #[cfg(target_os = "linux")]
 use crate::unit::SystemdUnits;
 #[cfg(unix)]
@@ -32,18 +32,18 @@ use crate::{
 const CONFIG_KEY: &str = "runtime";
 const MODEL_PREFIX: &str = "claude-";
 
-/// A unix account that may lease the subscription token for a Self run or a
-/// Persona turn, the unit its process must run in (`mind-self@<unit_instance>`
-/// or `mind-persona@<unit_instance>`, by `turn`), and the configured caller
-/// whose name its leases carry.
+/// A unix account that may lease the subscription token, the provider and full
+/// systemd unit its process must run in, its exclusivity scope, and the
+/// configured caller whose name its leases carry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LeaseCallerConfig {
+pub struct LeaseHolderConfig {
     pub unix_user: String,
     pub caller_id: String,
-    /// The kind of turn this account leases for: it fixes the unit, `mind-self@`
-    /// or `mind-persona@`, its process must run in.
-    pub turn: LeaseTurn,
-    pub unit_instance: String,
+    pub provider: String,
+    pub unit: String,
+    /// Exclusivity scope of this holder's leases: one per caller or one per
+    /// unit invocation.
+    pub scope: LeaseScope,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
@@ -92,14 +92,14 @@ pub struct ClaudeConnectorConfig {
     /// Ids are unique. Handles are bound to the caller that was given them.
     #[cultcache(key = 17)]
     pub callers: Vec<CallerConfig>,
-    /// Where the Self-run lease socket is bound (a systemd RuntimeDirectory),
+    /// Where the credential lease socket is bound (a systemd RuntimeDirectory),
     /// or none when this connector lends no token.
     #[cultcache(key = 19)]
     pub lease_socket: Option<PathBuf>,
     /// The accounts allowed to lease, each bound to a configured caller.
     /// Empty exactly when `lease_socket` is none.
     #[cultcache(key = 20)]
-    pub lease_callers: Vec<LeaseCallerConfig>,
+    pub lease_holders: Vec<LeaseHolderConfig>,
     /// The furthest a lease's expiry may lie from now.
     #[cultcache(key = 21)]
     pub lease_max_ms: u64,
@@ -249,17 +249,17 @@ impl ClaudeConnectorConfig {
 
     fn validate_leases(&self) -> Result<(), ConfigError> {
         // A key has no plan and is never lent: no lease socket, no lease row, whatever else the
-        // document says. Personas call with their own connection keys and need neither.
+        // document says. Callers use their own connection keys and need neither.
         if self.auth == ClaudeAuth::ApiKey
-            && (self.lease_socket.is_some() || !self.lease_callers.is_empty())
+            && (self.lease_socket.is_some() || !self.lease_holders.is_empty())
         {
             return Err(ConfigError::Invalid("auth"));
         }
         let Some(socket) = &self.lease_socket else {
-            return if self.lease_callers.is_empty() {
+            return if self.lease_holders.is_empty() {
                 Ok(())
             } else {
-                Err(ConfigError::Invalid("lease_callers"))
+                Err(ConfigError::Invalid("lease_holders"))
             };
         };
         if !socket.is_absolute() {
@@ -269,18 +269,19 @@ impl ClaudeConnectorConfig {
             return Err(ConfigError::Invalid("lease_max_ms"));
         }
         let mut users = BTreeSet::new();
-        if self.lease_callers.is_empty()
-            || !self.lease_callers.iter().all(|lease| {
+        if self.lease_holders.is_empty()
+            || !self.lease_holders.iter().all(|lease| {
                 is_trimmed_nonempty(&lease.unix_user)
                     && self
                         .callers
                         .iter()
                         .any(|caller| caller.caller_runtime_id == lease.caller_id)
-                    && is_unit_instance(&lease.unit_instance)
+                    && lease.provider == crate::config::PROVIDER
+                    && is_systemd_unit_name(&lease.unit)
                     && users.insert(lease.unix_user.as_str())
             })
         {
-            return Err(ConfigError::Invalid("lease_callers"));
+            return Err(ConfigError::Invalid("lease_holders"));
         }
         Ok(())
     }
@@ -322,12 +323,29 @@ impl ClaudeConnectorConfig {
     }
 }
 
-/// The `<instance>` of a unit name, as plain as a systemd instance can be.
-fn is_unit_instance(text: &str) -> bool {
-    !text.is_empty()
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+/// A systemd service unit name: `name.service` or `name@instance.service`.
+fn is_systemd_unit_name(text: &str) -> bool {
+    if text.len() > 256 {
+        return false;
+    }
+    let Some(stem) = text.strip_suffix(".service") else {
+        return false;
+    };
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && !part.ends_with('.')
+            && !part.contains("..")
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    match stem.split_once('@') {
+        Some((name, instance)) => {
+            !instance.contains('@') && valid_part(name) && valid_part(instance)
+        }
+        None => valid_part(stem),
+    }
 }
 
 fn is_trimmed_nonempty(text: &str) -> bool {
@@ -479,7 +497,7 @@ fn readiness_of(config: &ClaudeConnectorConfig) -> Result<Vec<CallerAdmission>, 
         }
     }
     if config.lease_socket.is_some() {
-        lease_callers_of(config)?;
+        lease_holders_of(config)?;
     }
     Ok(admissions)
 }
@@ -487,26 +505,27 @@ fn readiness_of(config: &ClaudeConnectorConfig) -> Result<Vec<CallerAdmission>, 
 /// The accounts allowed to lease, resolved to the uids the kernel will report
 /// for their connections. An account the system does not have is not ready.
 #[cfg(target_os = "linux")]
-fn lease_callers_of(config: &ClaudeConnectorConfig) -> Result<Vec<LeaseCaller>, ConfigError> {
+fn lease_holders_of(config: &ClaudeConnectorConfig) -> Result<Vec<LeaseHolder>, ConfigError> {
     config
-        .lease_callers
+        .lease_holders
         .iter()
         .map(|lease| {
             user_uid(&lease.unix_user)
-                .map(|uid| LeaseCaller {
+                .map(|uid| LeaseHolder {
                     uid,
                     caller_id: lease.caller_id.clone(),
-                    turn: lease.turn,
-                    unit_instance: lease.unit_instance.clone(),
+                    provider: lease.provider.clone(),
+                    unit: lease.unit.clone(),
+                    scope: lease.scope,
                 })
-                .ok_or(ConfigError::Unusable("lease_callers"))
+                .ok_or(ConfigError::Unusable("lease_holders"))
         })
         .collect()
 }
 
-/// Peer credentials identify a lease caller only on Linux.
+/// Peer credentials identify a lease holder only on Linux.
 #[cfg(not(target_os = "linux"))]
-fn lease_callers_of(_: &ClaudeConnectorConfig) -> Result<(), ConfigError> {
+fn lease_holders_of(_: &ClaudeConnectorConfig) -> Result<(), ConfigError> {
     Err(ConfigError::Unusable("lease_socket"))
 }
 
@@ -524,7 +543,7 @@ fn start_leases(
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::os::unix::net::UnixListener;
 
-    let callers = lease_callers_of(config)?;
+    let holders = lease_holders_of(config)?;
     // A socket a previous run left is replaced; anything else at the path is not ours.
     if std::fs::symlink_metadata(socket).is_ok_and(|found| found.file_type().is_socket()) {
         let _ = std::fs::remove_file(socket);
@@ -545,7 +564,7 @@ fn start_leases(
         .spawn(move || {
             let _ = serve_leases(
                 &listener,
-                callers,
+                holders,
                 limits,
                 service,
                 quota,
@@ -571,7 +590,7 @@ pub fn serve_config(path: &Path) -> Result<(), ConfigError> {
 }
 
 /// [`serve_config`] handing the quota cell to `started` once the meter runs:
-/// a test stands in for the swarm's lease requests only through here.
+/// a test stands in for lease requests only through here.
 #[cfg(unix)]
 fn serve_config_with(
     path: &Path,
@@ -701,7 +720,7 @@ mod tests {
                 max_output_tokens: 32_768,
             }],
             lease_socket: None,
-            lease_callers: Vec::new(),
+            lease_holders: Vec::new(),
             lease_max_ms: 3_600_000,
         };
         write_config(&at("connector.cc"), &config).unwrap();
@@ -711,10 +730,10 @@ mod tests {
 
         let path = at("connector.cc");
         let lease = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let swarm = lease.clone();
+        let held_quota = lease.clone();
         let served = std::thread::spawn(move || {
             serve_config_with(&path, |cell| {
-                *swarm.lock().unwrap() = Some(cell.clone());
+                *held_quota.lock().unwrap() = Some(cell.clone());
             })
         });
 
@@ -727,7 +746,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         };
         std::thread::sleep(Duration::from_millis(500));
-        assert!(!at("spawned").exists(), "a quiet swarm spends nothing");
+        assert!(!at("spawned").exists(), "an idle deployment spends nothing");
         let _lease = cell.asking();
 
         while !at("spawned").exists() {
@@ -797,6 +816,34 @@ mod tests {
 "
         );
         assert!(!written.contains("canary"));
+    }
+
+    #[test]
+    fn systemd_unit_names_allow_plain_and_instanced_services_only() {
+        assert!(is_systemd_unit_name("agent.service"));
+        assert!(is_systemd_unit_name("agent@alice.service"));
+        assert!(is_systemd_unit_name("foo.bar@baz-1_2.service"));
+        let max_len = format!("{}.service", "a".repeat(256 - ".service".len()));
+        assert_eq!(max_len.len(), 256);
+        assert!(is_systemd_unit_name(&max_len));
+
+        let too_long = format!("{}.service", "a".repeat(257 - ".service".len()));
+        for bad in [
+            "agent@.service",
+            "@a.service",
+            "a@b@c.service",
+            ".service",
+            "agent",
+            "a/b.service",
+            "a..b.service",
+            ".a.service",
+            "a.@b.service",
+            "a@.b.service",
+            "a b.service",
+            too_long.as_str(),
+        ] {
+            assert!(!is_systemd_unit_name(bad), "unexpectedly accepted {bad:?}");
+        }
     }
 
     #[cfg(unix)]

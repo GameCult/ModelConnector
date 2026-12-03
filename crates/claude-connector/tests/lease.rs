@@ -1,4 +1,4 @@
-//! The Self-run credential lease over a real unix socket: who may lease, where
+//! The credential lease over a real unix socket: who may lease, where
 //! the token goes, what ends a lease, and the one usage-derived refusal, the
 //! provider's own. Nothing is reserved and nothing is billed. The unit a peer
 //! runs in is the `PeerUnits` port, answered here by a fake.
@@ -14,18 +14,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use claude_connector::{
-    LeaseCaller, LeaseGranted, LeaseLimits, LeaseMessage, LeaseRefusalKind, LeaseRefused,
+    LeaseGranted, LeaseHolder, LeaseLimits, LeaseMessage, LeaseRefusalKind, LeaseRefused,
     LeaseRequest, LeaseUsageReadoutRequest, PeerUnit, PeerUnits, QuotaCell, TokenSource,
     decode_frame, encode_frame, serve_leases,
 };
-use model_connector::{CallerAdmission, LeaseTurn, PlanQuota, TransportService, UsageReadout};
+use model_connector::{CallerAdmission, LeaseScope, PlanQuota, TransportService, UsageReadout};
 use zeroize::Zeroizing;
 
 const CALLER: &str = "eureka";
 const MODEL: &str = "claude-opus-5-1";
 const TOKEN: &str = "sk-canary-lease-4c1f9a";
-const INSTANCE: &str = "eureka";
-const UNIT: &str = "mind-self@eureka.service";
+const UNIT: &str = "agent@alice.service";
 
 static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
@@ -102,7 +101,7 @@ struct Harness {
 }
 
 impl Harness {
-    /// The peers connect from invocation `n` of the Self unit.
+    /// The peers connect from invocation `n` of the configured unit.
     fn enter(&self, n: u64) {
         self.run_in(UNIT, n);
     }
@@ -224,7 +223,8 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
 /// What a harness is built from.
 struct Setup {
     uid: u32,
-    turn: LeaseTurn,
+    scope: LeaseScope,
+    unit: &'static str,
     token: Option<&'static str>,
     max_connections: usize,
 }
@@ -232,14 +232,15 @@ struct Setup {
 fn setup() -> Setup {
     Setup {
         uid: own_uid(),
-        turn: LeaseTurn::SelfRun,
+        scope: LeaseScope::PerCaller,
+        unit: UNIT,
         token: Some(TOKEN),
         max_connections: 8,
     }
 }
 
 /// A listener serving `uid` as the caller `eureka`. Peers start in invocation
-/// 1 of the Self unit.
+/// 1 of the configured unit.
 fn start(setup: Setup) -> Harness {
     let units = Arc::new(FakeUnits {
         peer: Mutex::new(None),
@@ -283,16 +284,17 @@ fn start(setup: Setup) -> Harness {
         tokens.clone(),
         units.clone(),
     );
-    let caller = LeaseCaller {
+    let holder = LeaseHolder {
         uid: setup.uid,
         caller_id: CALLER.to_string(),
-        turn: setup.turn,
-        unit_instance: INSTANCE.to_string(),
+        provider: "claude-code".to_string(),
+        unit: setup.unit.to_string(),
+        scope: setup.scope,
     };
     std::thread::spawn(move || {
         let _ = serve_leases(
             &listener,
-            vec![caller],
+            vec![holder],
             LeaseLimits {
                 socket_timeout: Duration::from_secs(2),
                 max_lease_ms: 3_600_000,
@@ -449,7 +451,7 @@ fn high_utilization_refuses_nothing() {
 }
 
 #[test]
-fn a_peer_uid_outside_the_lease_callers_is_refused_and_nothing_is_read() {
+fn a_peer_uid_outside_the_lease_holders_is_refused_and_nothing_is_read() {
     let harness = start(Setup {
         uid: own_uid().wrapping_add(1),
         ..setup()
@@ -460,9 +462,9 @@ fn a_peer_uid_outside_the_lease_callers_is_refused_and_nothing_is_read() {
 }
 
 #[test]
-fn the_configured_uid_outside_the_self_unit_is_refused_and_nothing_is_read() {
+fn the_configured_uid_outside_the_configured_unit_is_refused_and_nothing_is_read() {
     let harness = start(setup());
-    harness.run_in("mind-persona@eureka.service", 1);
+    harness.run_in("other.service", 1);
     let answer = ask(&harness, 60_000);
     assert_eq!(refusal_of(&answer), Some(LeaseRefusalKind::UnknownCaller));
     assert_eq!(harness.tokens.reads.load(Ordering::SeqCst), 0);
@@ -699,7 +701,7 @@ fn a_readout_answers_the_cells_windows_and_lends_nothing() {
 }
 
 #[test]
-fn a_peer_outside_the_lease_callers_still_reads_usage() {
+fn a_peer_outside_the_lease_holders_still_reads_usage() {
     let harness = start(Setup {
         uid: own_uid().wrapping_add(1),
         ..setup()
@@ -725,4 +727,62 @@ fn a_readout_beside_a_held_lease_leaves_it_held() {
     let second = ask(&harness, 60_000);
     assert_eq!(refusal_of(&second), Some(LeaseRefusalKind::Busy));
     assert!(granted_ok(&held));
+}
+
+#[test]
+fn per_invocation_holder_in_configured_unit_leases_and_other_unit_is_refused() {
+    let harness = start(Setup {
+        scope: LeaseScope::PerInvocation,
+        unit: "agent@alice.service",
+        ..setup()
+    });
+    harness.run_in("agent@alice.service", 1);
+    let answer = ask(&harness, 60_000);
+    assert!(granted_ok(&answer));
+    assert_eq!(
+        granted(&answer).lease_id,
+        format!("lease:{}:invocation", invocation(1))
+    );
+
+    harness.run_in("other.service", 2);
+    let refused = ask(&harness, 60_000);
+    assert_eq!(refusal_of(&refused), Some(LeaseRefusalKind::UnknownCaller));
+}
+
+#[test]
+fn per_caller_and_per_invocation_busy_rules() {
+    let per_caller = start(Setup {
+        scope: LeaseScope::PerCaller,
+        ..setup()
+    });
+    let first = ask(&per_caller, 60_000);
+    assert!(granted_ok(&first));
+    assert_eq!(
+        granted(&first).lease_id,
+        format!("lease:{}", invocation(1))
+    );
+    per_caller.enter(2);
+    assert_eq!(
+        refusal_of(&ask(&per_caller, 60_000)),
+        Some(LeaseRefusalKind::Busy)
+    );
+    drop(first);
+
+    let per_invocation = start(Setup {
+        scope: LeaseScope::PerInvocation,
+        ..setup()
+    });
+    let inv1 = ask(&per_invocation, 60_000);
+    assert!(granted_ok(&inv1));
+    assert_eq!(
+        refusal_of(&ask(&per_invocation, 60_000)),
+        Some(LeaseRefusalKind::Busy)
+    );
+    per_invocation.enter(2);
+    let inv2 = ask(&per_invocation, 60_000);
+    assert!(granted_ok(&inv2));
+    assert_eq!(
+        granted(&inv2).lease_id,
+        format!("lease:{}:invocation", invocation(2))
+    );
 }

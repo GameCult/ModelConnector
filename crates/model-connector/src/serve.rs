@@ -172,7 +172,7 @@ pub fn serve(
 }
 
 /// `serve` over a service the caller opened and keeps a handle to, so another
-/// front of the same service (the Self-run credential lease) shares its
+/// front of the same service (the credential lease) shares its
 /// replay store and plan. The limits must already have been validated against the
 /// service's admissions.
 pub fn serve_service(
