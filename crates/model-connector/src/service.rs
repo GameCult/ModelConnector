@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use cultcache_rs::{CacheBackingStore, CultCache, DatabaseEntry, OwnedRedbMessagePackBackingStore};
@@ -104,10 +104,20 @@ const REJECTED: &str = "rejected";
 /// `rejected` and its own reset lies in the future. The one usage-derived
 /// refusal there is. It repeats the provider's word with the provider's
 /// expiry, and no utilization figure is ever compared to anything.
-pub(crate) fn provider_rejects(plan: &PlanQuotaSnapshot, now_unix_ms: u64) -> bool {
+pub(crate) fn plan_rejects(plan: &PlanQuotaSnapshot, now_unix_ms: u64) -> bool {
     plan.windows
         .iter()
         .any(|window| window.status == REJECTED && window.resets_at_unix_ms > now_unix_ms)
+}
+
+/// Whether the invoked model's routed provider is refusing right now: `plan`
+/// names that provider as its owner and reports an unexpired `rejected` window.
+pub(crate) fn provider_rejects(
+    plan: Option<(&str, &PlanQuotaSnapshot)>,
+    provider: &str,
+    now_unix_ms: u64,
+) -> bool {
+    matches!(plan, Some((owner, snapshot)) if owner == provider && plan_rejects(snapshot, now_unix_ms))
 }
 
 /// A credential lease while its holder keeps it.
@@ -217,6 +227,45 @@ pub enum TransportAdmission {
     Reply(TransportEnvelope),
 }
 
+/// Validated model-id to provider-tag table for [`TransportService`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderRoutes {
+    routes: BTreeMap<String, String>,
+}
+
+impl ProviderRoutes {
+    pub fn new(routes: impl IntoIterator<Item = (String, String)>) -> Result<Self, ServiceError> {
+        let mut validated = BTreeMap::new();
+        for (model, provider) in routes {
+            if require_id(&model, "model").is_err()
+                || model.len() > MAX_IDENTITY_BYTES
+                || require_id(&provider, "provider").is_err()
+                || provider.len() > MAX_IDENTITY_BYTES
+                || provider == STAND_IN_PROVIDER
+            {
+                return Err(ServiceError::InvalidAdmission);
+            }
+            match validated.get(&model) {
+                Some(existing) if existing != &provider => {
+                    return Err(ServiceError::InvalidAdmission);
+                }
+                Some(_) => {}
+                None => {
+                    validated.insert(model, provider);
+                }
+            }
+        }
+        if validated.is_empty() {
+            return Err(ServiceError::InvalidAdmission);
+        }
+        Ok(Self { routes: validated })
+    }
+
+    pub fn provider_for(&self, model: &str) -> Option<&str> {
+        self.routes.get(model).map(String::as_str)
+    }
+}
+
 pub struct TransportService {
     callers: HashMap<String, CallerAdmission>,
     /// The requests between claim and completion.
@@ -227,22 +276,22 @@ pub struct TransportService {
     leases: HashMap<RequestIdentity, LiveLease>,
     replay_store: CultCache,
     max_expiry_skew_ms: u64,
-    provider: String,
+    routes: ProviderRoutes,
 }
 
 impl TransportService {
-    /// `provider` is the tag of the backend this service fronts. The service
-    /// owns it from here on: it decides which reasoning state is foreign and
+    /// `routes` maps every served model id to the provider tag the service
+    /// owns from here on: it decides which reasoning state is foreign and
     /// what provider every receipt names.
     pub fn open(
         replay_store_path: &Path,
-        provider: &str,
+        routes: ProviderRoutes,
         admissions: impl IntoIterator<Item = CallerAdmission>,
         max_expiry_skew_ms: u64,
     ) -> Result<Self, ServiceError> {
         Self::with_store(
             OwnedRedbMessagePackBackingStore::new(replay_store_path).map_err(replay_store_error)?,
-            provider,
+            routes,
             admissions,
             max_expiry_skew_ms,
         )
@@ -251,14 +300,11 @@ impl TransportService {
     /// `open` over any backing store, so a test can inject one that fails.
     pub fn with_store(
         store: impl CacheBackingStore + 'static,
-        provider: &str,
+        routes: ProviderRoutes,
         admissions: impl IntoIterator<Item = CallerAdmission>,
         max_expiry_skew_ms: u64,
     ) -> Result<Self, ServiceError> {
-        if max_expiry_skew_ms == 0
-            || require_id(provider, "provider").is_err()
-            || provider == STAND_IN_PROVIDER
-        {
+        if max_expiry_skew_ms == 0 {
             return Err(ServiceError::InvalidAdmission);
         }
         let admissions: Vec<CallerAdmission> = admissions.into_iter().collect();
@@ -311,7 +357,7 @@ impl TransportService {
             leases: HashMap::new(),
             replay_store,
             max_expiry_skew_ms,
-            provider: provider.to_string(),
+            routes,
         })
     }
 
@@ -358,7 +404,7 @@ impl TransportService {
         &mut self,
         envelope: &TransportEnvelope,
         now_unix_ms: u64,
-        plan: &PlanQuotaSnapshot,
+        plan: Option<(&str, &PlanQuotaSnapshot)>,
         max_frame_bytes: usize,
     ) -> Result<TransportAdmission, ServiceError> {
         validate_envelope(envelope, EnvelopeKind::Invocation)?;
@@ -387,14 +433,20 @@ impl TransportService {
         if let Err(error) = invocation.validate(now_unix_ms, self.max_expiry_skew_ms) {
             return self.reply_refusal(&invocation, contract_refusal(&error), &security);
         }
-        if !caller.allowed_models.contains(&invocation.request.model) {
+        let Some(provider) = caller
+            .allowed_models
+            .contains(&invocation.request.model)
+            .then(|| self.routes.provider_for(&invocation.request.model))
+            .flatten()
+            .map(str::to_string)
+        else {
             return self.reply_refusal(&invocation, Refusal::ModelNotAllowed, &security);
-        }
+        };
         if invocation.request.max_output_tokens > caller.max_output_tokens {
             return self.reply_refusal(&invocation, Refusal::OutputBound, &security);
         }
         let (request, foreign_reasoning_dropped) =
-            match partition_reasoning(&invocation.request, &self.provider) {
+            match partition_reasoning(&invocation.request, &provider) {
                 Ok(partition) => partition,
                 Err(refusal) => return self.reply_refusal(&invocation, refusal, &security),
             };
@@ -448,7 +500,7 @@ impl TransportService {
         }
         // The provider's own refusal binds new work only: a request already
         // recorded is answered whatever the provider says now.
-        if provider_rejects(plan, now_unix_ms) {
+        if provider_rejects(plan, &provider, now_unix_ms) {
             return self.reply_refusal(&invocation, Refusal::ProviderRejected, &security);
         }
         if self
@@ -484,7 +536,7 @@ impl TransportService {
                     native_request_sha256: invocation.native_request_sha256,
                     provider_request_sha256: invocation.provider_request_sha256,
                     model: invocation.request.model.clone(),
-                    provider: self.provider.clone(),
+                    provider,
                     foreign_reasoning_dropped,
                     // Replaced by the backend's outcome in `transported`.
                     outcome: TransportOutcome::Failed {
@@ -602,9 +654,12 @@ impl TransportService {
         max_frame_bytes: usize,
         kind: FailureKind,
     ) -> Result<TransportEnvelope, ServiceError> {
-        let (_, foreign_reasoning_dropped) =
-            partition_reasoning(&invocation.request, &self.provider)
-                .map_err(|_| ServiceError::InvalidCompletion)?;
+        let provider = self
+            .routes
+            .provider_for(&invocation.request.model)
+            .ok_or(ServiceError::InvalidCompletion)?;
+        let (_, foreign_reasoning_dropped) = partition_reasoning(&invocation.request, provider)
+            .map_err(|_| ServiceError::InvalidCompletion)?;
         let stand_in = encrypt_result(
             &stand_in_failure(
                 &invocation.caller_runtime_id,
@@ -631,8 +686,11 @@ impl TransportService {
         let TransportDisposition::Transported { receipt, .. } = &result.disposition else {
             return false;
         };
+        let Some(provider) = self.routes.provider_for(&claim.invocation.request.model) else {
+            return false;
+        };
         result.validate_against(&claim.invocation).is_ok()
-            && receipt.provider == self.provider
+            && receipt.provider == provider
             && receipt.foreign_reasoning_dropped == claim.call.receipt.foreign_reasoning_dropped
     }
 
@@ -804,7 +862,7 @@ mod tests {
         assert!(matches!(
             TransportService::open(
                 &store.path,
-                "fixture-sse",
+                routes(),
                 [
                     caller("epiphany-yggdrasil", "shared-key", 1),
                     caller("ghostlight-yggdrasil", "shared-key", 1),
@@ -1007,7 +1065,7 @@ mod tests {
         assert!(matches!(
             TransportService::open(
                 &store.path,
-                "fixture-sse",
+                routes(),
                 [CallerAdmission::new(
                     "epiphany-yggdrasil",
                     "rotated-connection-key",
@@ -1119,7 +1177,7 @@ mod tests {
                 32_768,
             )
             .unwrap();
-            TransportService::open(&store.path, "fixture-sse", [admission], 5_000)
+            TransportService::open(&store.path, routes(), [admission], 5_000)
                 .unwrap()
                 .begin_unplanned(&envelope, 1_000, FRAME)
         };
@@ -1191,7 +1249,7 @@ mod tests {
         assert!(
             TransportService::open(
                 &control.path,
-                "fixture-sse",
+                routes(),
                 [caller(CALLER, KEY, 1)],
                 5_000
             )
@@ -1216,7 +1274,7 @@ mod tests {
                 matches!(
                     TransportService::open(
                         &store.path,
-                        "fixture-sse",
+                        routes(),
                         [caller(CALLER, KEY, 1)],
                         5_000
                     ),
@@ -1749,19 +1807,45 @@ mod tests {
 
     #[test]
     fn open_refuses_a_blank_or_stand_in_provider_tag() {
-        let store = TestStore::new();
-        for tag in ["", " ", STAND_IN_PROVIDER] {
+        assert!(matches!(
+            ProviderRoutes::new(Vec::<(String, String)>::new()),
+            Err(ServiceError::InvalidAdmission)
+        ));
+        let over = "x".repeat(MAX_IDENTITY_BYTES + 1);
+        for bad_model in ["", " ", " gpt-5.4", "gpt-5.4 ", over.as_str()] {
             assert!(
                 matches!(
-                    TransportService::open(&store.path, tag, [caller(CALLER, KEY, 1)], 5_000),
+                    ProviderRoutes::new([(bad_model.to_string(), "fixture-sse".to_string())]),
                     Err(ServiceError::InvalidAdmission)
                 ),
-                "{tag:?}"
+                "bad model {bad_model:?}"
             );
         }
+        for bad_tag in ["", " ", " p", "p ", STAND_IN_PROVIDER, over.as_str()] {
+            assert!(
+                matches!(
+                    ProviderRoutes::new([("gpt-5.4".to_string(), bad_tag.to_string())]),
+                    Err(ServiceError::InvalidAdmission)
+                ),
+                "bad provider {bad_tag:?}"
+            );
+        }
+        assert!(matches!(
+            ProviderRoutes::new([
+                ("gpt-5.4".to_string(), "p".to_string()),
+                ("gpt-5.4".to_string(), "q".to_string()),
+            ]),
+            Err(ServiceError::InvalidAdmission)
+        ));
+        let max = "x".repeat(MAX_IDENTITY_BYTES);
+        let deduped =
+            ProviderRoutes::new([(max.clone(), max.clone()), (max.clone(), max.clone())]).unwrap();
+        assert_eq!(deduped.provider_for(&max), Some(max.as_str()));
+        assert_eq!(deduped.provider_for("missing"), None);
+
+        let store = TestStore::new();
         assert!(
-            TransportService::open(&store.path, "fixture-sse", [caller(CALLER, KEY, 1)], 5_000)
-                .is_ok()
+            TransportService::open(&store.path, routes(), [caller(CALLER, KEY, 1)], 5_000).is_ok()
         );
     }
 
@@ -1920,12 +2004,7 @@ mod tests {
             now_unix_ms: u64,
             max_frame_bytes: usize,
         ) -> Result<TransportAdmission, ServiceError> {
-            self.begin(
-                envelope,
-                now_unix_ms,
-                &PlanQuotaSnapshot::default(),
-                max_frame_bytes,
-            )
+            self.begin(envelope, now_unix_ms, None, max_frame_bytes)
         }
     }
 
@@ -1945,7 +2024,7 @@ mod tests {
         service: &mut TransportService,
         request_id: &str,
         now: u64,
-        plan: &PlanQuotaSnapshot,
+        plan: Option<(&str, &PlanQuotaSnapshot)>,
     ) -> (TransportAdmission, TransportInvocation) {
         let mut request = invocation_for(CALLER, request_id).request;
         request.request_id = request_id.to_string();
@@ -1974,12 +2053,23 @@ mod tests {
         let store = TestStore::new();
         let mut service = open_service(&store, 4);
         let rejected = plan_of(1_000, "rejected", 10_000);
-        let (refused, invocation) = begin_under(&mut service, "request-1", 9_999, &rejected);
+        let (refused, invocation) = begin_under(
+            &mut service,
+            "request-1",
+            9_999,
+            Some(("fixture-sse", &rejected)),
+        );
         assert_eq!(refusal_of(refused, &invocation), Refusal::ProviderRejected);
         // At the provider's own reset the refusal lifts, and it was never
         // recorded: the same id is admitted.
         assert!(matches!(
-            begin_under(&mut service, "request-1", 10_000, &rejected).0,
+            begin_under(
+                &mut service,
+                "request-1",
+                10_000,
+                Some(("fixture-sse", &rejected)),
+            )
+            .0,
             TransportAdmission::Execute(_)
         ));
     }
@@ -1991,7 +2081,13 @@ mod tests {
         for (n, status) in ["allowed", "allowed_warning"].into_iter().enumerate() {
             let plan = plan_of(999, status, 1_000_000);
             assert!(matches!(
-                begin_under(&mut service, &format!("request-{n}"), 1_000, &plan).0,
+                begin_under(
+                    &mut service,
+                    &format!("request-{n}"),
+                    1_000,
+                    Some(("fixture-sse", &plan)),
+                )
+                .0,
                 TransportAdmission::Execute(_)
             ));
         }
@@ -2006,7 +2102,12 @@ mod tests {
         let answer = service.complete(*claim, result, FRAME).unwrap();
         let rejected = plan_of(1_000, "rejected", 1_000_000);
         let again = service
-            .begin(&raw_envelope(&invocation), 1_000, &rejected, FRAME)
+            .begin(
+                &raw_envelope(&invocation),
+                1_000,
+                Some(("fixture-sse", &rejected)),
+                FRAME,
+            )
             .unwrap();
         assert_eq!(again, TransportAdmission::Reply(answer));
     }
@@ -2045,7 +2146,7 @@ mod tests {
                 .unwrap();
         }
         assert!(matches!(
-            TransportService::open(&store.path, "fixture-sse", [caller(CALLER, KEY, 1)], 5_000),
+            TransportService::open(&store.path, routes(), [caller(CALLER, KEY, 1)], 5_000),
             Err(ServiceError::ReplayStore(_))
         ));
     }
@@ -2144,8 +2245,7 @@ mod tests {
         let store = FlakyStore::new(0);
         let allowance = store.allowance();
         let mut service =
-            TransportService::with_store(store, "fixture-sse", [caller(CALLER, KEY, 1)], 5_000)
-                .unwrap();
+            TransportService::with_store(store, routes(), [caller(CALLER, KEY, 1)], 5_000).unwrap();
         let invocation = invocation_for(CALLER, "request-1");
         assert!(matches!(
             service.begin_unplanned(&raw_envelope(&invocation), 1_000, FRAME),
@@ -2163,8 +2263,7 @@ mod tests {
         let store = FlakyStore::new(1);
         let allowance = store.allowance();
         let mut service =
-            TransportService::with_store(store, "fixture-sse", [caller(CALLER, KEY, 1)], 5_000)
-                .unwrap();
+            TransportService::with_store(store, routes(), [caller(CALLER, KEY, 1)], 5_000).unwrap();
         let (claim, invocation) = claim_for(&mut service, "request-1");
         let result = text_result(claim.call(), "done");
         assert!(matches!(
@@ -2179,5 +2278,253 @@ mod tests {
             .unwrap();
         assert_eq!(refusal_of(again, &invocation), Refusal::Indeterminate);
         let _ = claim_for(&mut service, "request-2");
+    }
+
+    fn two_route_service(store: &TestStore, max_concurrent_requests: usize) -> TransportService {
+        let routes = ProviderRoutes::new([
+            ("model-a".to_string(), "p".to_string()),
+            ("model-b".to_string(), "q".to_string()),
+        ])
+        .unwrap();
+        let admission = CallerAdmission::new(
+            CALLER,
+            KEY,
+            1,
+            ["model-a".to_string(), "model-b".to_string()],
+            max_concurrent_requests,
+            64 * 1024,
+            32_768,
+        )
+        .unwrap();
+        TransportService::open(&store.path, routes, [admission], 5_000).unwrap()
+    }
+
+    fn invocation_for_model(
+        request_id: &str,
+        model: &str,
+        now_unix_ms: u64,
+        input: Vec<InputItem>,
+    ) -> TransportInvocation {
+        let mut request = invocation_for(CALLER, request_id).request;
+        request.model = model.to_string();
+        request.input = input;
+        TransportInvocation::new(CALLER, now_unix_ms + 1_000, [7; 32], request).unwrap()
+    }
+
+    #[test]
+    fn foreign_reasoning_across_routes_p_and_q() {
+        let store = TestStore::new();
+        let mut service = two_route_service(&store, 1);
+
+        let foreign_in_flight = invocation_for_model(
+            "in-flight-q-on-a",
+            "model-a",
+            1_000,
+            vec![user("turn"), state("q", "model-b", 1)],
+        );
+        let refused = service
+            .begin_unplanned(&raw_envelope(&foreign_in_flight), 1_000, FRAME)
+            .unwrap();
+        assert_eq!(
+            refusal_of(refused, &foreign_in_flight),
+            Refusal::ForeignReasoningState
+        );
+
+        let completed_q = invocation_for_model(
+            "completed-q-on-a",
+            "model-a",
+            1_000,
+            vec![state("q", "model-b", 1), user("next")],
+        );
+        let TransportAdmission::Execute(claim) = service
+            .begin_unplanned(&raw_envelope(&completed_q), 1_000, FRAME)
+            .unwrap()
+        else {
+            panic!("completed foreign state must be dropped, not refused");
+        };
+        assert_eq!(claim.call().foreign_reasoning_dropped(), 1);
+        assert_eq!(claim.call().request().input, vec![user("next")]);
+        assert_eq!(claim.call().receipt.provider, "p");
+        let result = text_result(claim.call(), "ok");
+        let response = service.complete(*claim, result, FRAME).unwrap();
+        let TransportDisposition::Transported { receipt, .. } =
+            decrypt_result(&response, &security(KEY), &completed_q)
+                .unwrap()
+                .disposition
+        else {
+            panic!("expected transported result");
+        };
+        assert_eq!(receipt.provider, "p");
+        assert_eq!(receipt.foreign_reasoning_dropped, 1);
+
+        let own_p = invocation_for_model(
+            "own-p-on-a",
+            "model-a",
+            1_000,
+            vec![user("next"), state("p", "model-a", 2)],
+        );
+        let TransportAdmission::Execute(claim) = service
+            .begin_unplanned(&raw_envelope(&own_p), 1_000, FRAME)
+            .unwrap()
+        else {
+            panic!("own p state on model-a must pass");
+        };
+        assert_eq!(claim.call().foreign_reasoning_dropped(), 0);
+        assert_eq!(claim.call().receipt.provider, "p");
+    }
+
+    #[test]
+    fn same_tag_reasoning_on_other_route_passes() {
+        let store = TestStore::new();
+        let mut service = two_route_service(&store, 1);
+        let q_state = state("q", "model-b", 3);
+        let invocation = invocation_for_model(
+            "q-on-b",
+            "model-b",
+            1_000,
+            vec![user("hi"), q_state.clone()],
+        );
+        let TransportAdmission::Execute(claim) = service
+            .begin_unplanned(&raw_envelope(&invocation), 1_000, FRAME)
+            .unwrap()
+        else {
+            panic!("q state on q-routed model-b must pass");
+        };
+        assert_eq!(claim.call().foreign_reasoning_dropped(), 0);
+        assert_eq!(claim.call().request().input, vec![user("hi"), q_state]);
+        assert_eq!(claim.call().receipt.provider, "q");
+        let result = text_result(claim.call(), "ok");
+        let response = service.complete(*claim, result, FRAME).unwrap();
+        let TransportDisposition::Transported { receipt, .. } =
+            decrypt_result(&response, &security(KEY), &invocation)
+                .unwrap()
+                .disposition
+        else {
+            panic!("expected transported result");
+        };
+        assert_eq!(receipt.provider, "q");
+        assert_eq!(receipt.foreign_reasoning_dropped, 0);
+    }
+
+    #[test]
+    fn receipt_tag_mismatch_returns_stand_in_failure() {
+        let store = TestStore::new();
+        let mut service = two_route_service(&store, 1);
+        let invocation = invocation_for_model("mismatch", "model-a", 1_000, vec![user("hi")]);
+        let TransportAdmission::Execute(claim) = service
+            .begin_unplanned(&raw_envelope(&invocation), 1_000, FRAME)
+            .unwrap()
+        else {
+            panic!("expected execution claim");
+        };
+        let mut bad = text_result(claim.call(), "done");
+        let TransportDisposition::Transported { receipt, .. } = &mut bad.disposition else {
+            unreachable!();
+        };
+        receipt.provider = "q".to_string();
+        let response = service.complete(*claim, bad, FRAME).unwrap();
+        let answer = decrypt_result(&response, &security(KEY), &invocation).unwrap();
+        let TransportDisposition::Transported { events, receipt } = &answer.disposition else {
+            panic!("expected stand-in failure");
+        };
+        assert!(events.is_empty());
+        assert_eq!(receipt.provider, STAND_IN_PROVIDER);
+        assert!(matches!(
+            receipt.outcome,
+            TransportOutcome::Failed {
+                kind: FailureKind::Provider,
+                ..
+            }
+        ));
+
+        let TransportAdmission::Reply(replay) = service
+            .begin_unplanned(&raw_envelope(&invocation), 1_000, FRAME)
+            .unwrap()
+        else {
+            panic!("retry must replay stand-in failure");
+        };
+        assert_eq!(replay, response);
+
+        let next = invocation_for_model("after-mismatch", "model-b", 1_000, vec![user("hi")]);
+        assert!(matches!(
+            service
+                .begin_unplanned(&raw_envelope(&next), 1_000, FRAME)
+                .unwrap(),
+            TransportAdmission::Execute(_)
+        ));
+    }
+
+    #[test]
+    fn unrouted_model_is_refused_model_not_allowed() {
+        let store = TestStore::new();
+        let admission = CallerAdmission::new(
+            CALLER,
+            KEY,
+            1,
+            ["gpt-5.4".to_string(), "unrouted-model".to_string()],
+            1,
+            64 * 1024,
+            32_768,
+        )
+        .unwrap();
+        let mut service =
+            TransportService::open(&store.path, routes(), [admission], 5_000).unwrap();
+        let unrouted = invocation_for_model("unrouted", "unrouted-model", 1_000, vec![user("hi")]);
+        let refused = service
+            .begin_unplanned(&raw_envelope(&unrouted), 1_000, FRAME)
+            .unwrap();
+        assert_eq!(refusal_of(refused, &unrouted), Refusal::ModelNotAllowed);
+
+        let routed = invocation_for_model("routed", "gpt-5.4", 1_000, vec![user("hi")]);
+        assert!(matches!(
+            service
+                .begin_unplanned(&raw_envelope(&routed), 1_000, FRAME)
+                .unwrap(),
+            TransportAdmission::Execute(_)
+        ));
+    }
+
+    #[test]
+    fn rejecting_plan_refuses_only_its_owner_route() {
+        let store = TestStore::new();
+        let mut service = two_route_service(&store, 4);
+        let rejected = plan_of(1_000, "rejected", 10_000);
+
+        let model_a = invocation_for_model("a-rejected", "model-a", 9_999, vec![user("hi")]);
+        let refused = service
+            .begin(
+                &raw_envelope(&model_a),
+                9_999,
+                Some(("p", &rejected)),
+                FRAME,
+            )
+            .unwrap();
+        assert_eq!(refusal_of(refused, &model_a), Refusal::ProviderRejected);
+
+        let model_b = invocation_for_model("b-admitted", "model-b", 9_999, vec![user("hi")]);
+        let TransportAdmission::Execute(claim_b) = service
+            .begin(
+                &raw_envelope(&model_b),
+                9_999,
+                Some(("p", &rejected)),
+                FRAME,
+            )
+            .unwrap()
+        else {
+            panic!("model-b routed to q must not be refused by p's plan");
+        };
+        assert_eq!(claim_b.call().receipt.provider, "q");
+
+        assert!(matches!(
+            service
+                .begin(
+                    &raw_envelope(&model_a),
+                    10_000,
+                    Some(("p", &rejected)),
+                    FRAME,
+                )
+                .unwrap(),
+            TransportAdmission::Execute(_)
+        ));
     }
 }

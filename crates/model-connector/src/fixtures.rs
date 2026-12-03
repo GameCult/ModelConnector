@@ -172,10 +172,15 @@ pub(crate) fn caller(
 }
 
 #[cfg(feature = "daemon")]
+pub(crate) fn routes() -> crate::ProviderRoutes {
+    crate::ProviderRoutes::new([("gpt-5.4".to_string(), "fixture-sse".to_string())]).unwrap()
+}
+
+#[cfg(feature = "daemon")]
 pub(crate) fn open_service(store: &TestStore, max_concurrent_requests: usize) -> TransportService {
     TransportService::open(
         &store.path,
-        "fixture-sse",
+        routes(),
         [
             caller(
                 "epiphany-yggdrasil",

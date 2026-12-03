@@ -348,17 +348,13 @@ impl ProviderBackend for ClaudeCodeBackend {
         )
     }
 
-    fn provider(&self) -> &str {
-        PROVIDER
-    }
-
     fn execute(&self, call: &ProviderCall) -> TransportResult {
         let (events, outcome) = self.run(call.request(), call.caller_runtime_id(), false);
         call.transported(events, outcome)
     }
 
-    fn plan_quota(&self) -> PlanQuotaSnapshot {
-        self.quota.snapshot()
+    fn plan_quota(&self) -> Option<(&str, PlanQuotaSnapshot)> {
+        Some((PROVIDER, self.quota.snapshot()))
     }
 }
 

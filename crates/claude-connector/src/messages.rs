@@ -42,9 +42,9 @@
 use std::time::Duration;
 
 use model_connector::{
-    CacheRetention, FailureKind, InputItem, PlanQuotaSnapshot, ProviderBackend, ProviderCall,
-    ProviderRequest, ReasoningEffort, StopReason, ToolChoice, TransportEvent,
-    TransportEventPayload, TransportOutcome, TransportResult, Usage,
+    CacheRetention, FailureKind, InputItem, ProviderBackend, ProviderCall, ProviderRequest,
+    ReasoningEffort, StopReason, ToolChoice, TransportEvent, TransportEventPayload,
+    TransportOutcome, TransportResult, Usage,
 };
 use serde_json::{Map, Value, json};
 
@@ -207,14 +207,6 @@ impl ProviderBackend for MessagesBackend {
             Some(_) => Ok(()),
             None => Err(self.keys.missing()),
         }
-    }
-
-    fn provider(&self) -> &str {
-        PROVIDER
-    }
-
-    fn plan_quota(&self) -> PlanQuotaSnapshot {
-        PlanQuotaSnapshot::default()
     }
 
     fn execute(&self, call: &ProviderCall) -> TransportResult {

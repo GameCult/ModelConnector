@@ -18,26 +18,24 @@ use crate::envelope::{
 };
 use crate::readout::PlanQuotaSnapshot;
 use crate::service::{
-    CallerAdmission, ProviderCall, TransportAdmission, TransportService, distinct_admissions,
+    CallerAdmission, ProviderCall, ProviderRoutes, TransportAdmission, TransportService,
+    distinct_admissions,
 };
 
-/// The only provider seam of the connector kit. A connector binary implements
-/// it over one model provider; the kit names no provider.
+/// The provider seam of the connector kit. A connector binary implements
+/// it over one or more model routes; the kit derives the provider tag per
+/// model from [`ProviderRoutes`].
 pub trait ProviderBackend: Send + Sync {
     /// Whether the provider can take work; `Err` names the backend field that
     /// is not ready, never a value. `serve` consults it once, before it opens
     /// the replay store or accepts a connection; the request path does not
     /// consult it.
     fn ready(&self) -> Result<(), &'static str>;
-    /// The tag of the provider this backend fronts. The service owns it from
-    /// `serve` on: it names the provider on every receipt and decides which
-    /// reasoning state is foreign.
-    fn provider(&self) -> &str;
-    /// What the provider's own plan allows and has used, for the usage
-    /// readout and the provider's own refusals. A provider with no plan to report
-    /// keeps the default.
-    fn plan_quota(&self) -> PlanQuotaSnapshot {
-        PlanQuotaSnapshot::default()
+    /// What one provider's own plan allows and has used together with that
+    /// provider's tag, for the usage readout and that provider's own refusals.
+    /// A backend with no plan to report keeps `None`.
+    fn plan_quota(&self) -> Option<(&str, PlanQuotaSnapshot)> {
+        None
     }
     /// Executes one admitted call. The service has already bound it to its
     /// caller and recorded its replay claim. The call cannot show a foreign
@@ -158,13 +156,14 @@ pub fn serve(
     limits: ServeLimits,
     admissions: Vec<CallerAdmission>,
     replay_store: &Path,
+    routes: ProviderRoutes,
     backend: Arc<dyn ProviderBackend>,
 ) -> Result<(), ServeError> {
     limits.validate(&admissions)?;
     admit_listener(&listener, backend.as_ref())?;
     let service = Arc::new(Mutex::new(TransportService::open(
         replay_store,
-        backend.provider(),
+        routes,
         admissions,
         limits.max_expiry_skew_ms,
     )?));
@@ -261,7 +260,10 @@ fn answer_frame(
     let envelope = match decode_request_frame(request).map_err(|_| ServeError::FrameEncoding)? {
         RequestFrame::Invoke(envelope) => envelope,
         RequestFrame::UsageReadout(envelope) => {
-            let plan = backend.plan_quota();
+            let plan = backend
+                .plan_quota()
+                .map(|(_, snapshot)| snapshot)
+                .unwrap_or_default();
             let response = service
                 .lock()
                 .map_err(|_| ServeError::ServicePoisoned)?
@@ -270,13 +272,15 @@ fn answer_frame(
                 .map_err(|_| ServeError::FrameEncoding);
         }
     };
+    let plan = backend.plan_quota();
     let admission = service
         .lock()
         .map_err(|_| ServeError::ServicePoisoned)?
         .begin(
             &envelope,
             unix_ms()?,
-            &backend.plan_quota(),
+            plan.as_ref()
+                .map(|(provider, snapshot)| (*provider, snapshot)),
             limits.max_frame_bytes,
         )?;
     let response = match admission {
@@ -382,7 +386,7 @@ mod tests {
         FailureKind, Refusal, TransportDisposition, TransportEvent, TransportEventPayload,
         TransportInvocation, TransportOutcome, TransportResult,
     };
-    use crate::fixtures::{TestStore, caller, invocation_for, receipt, request};
+    use crate::fixtures::{TestStore, caller, invocation_for, receipt, request, routes};
 
     const CALLER: &str = "epiphany-yggdrasil";
     const KEY: &str = "epiphany-distinct-test-key";
@@ -410,10 +414,6 @@ mod tests {
         fn ready(&self) -> Result<(), &'static str> {
             self.ready_calls.fetch_add(1, Ordering::SeqCst);
             self.ready.then_some(()).ok_or("fixture")
-        }
-
-        fn provider(&self) -> &str {
-            "fixture-sse"
         }
 
         fn execute(&self, call: &ProviderCall) -> TransportResult {
@@ -458,7 +458,14 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let path = path.to_path_buf();
         thread::spawn(move || {
-            let _ = sender.send(serve(listener, limits, admissions, &path, backend));
+            let _ = sender.send(serve(
+                listener,
+                limits,
+                admissions,
+                &path,
+                routes(),
+                backend,
+            ));
         });
         receiver.recv_timeout(Duration::from_secs(2)).ok()
     }
@@ -484,7 +491,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = listener.local_addr().unwrap();
         let path = store.path.clone();
-        thread::spawn(move || serve(listener, limits(), admissions, &path, backend));
+        thread::spawn(move || serve(listener, limits(), admissions, &path, routes(), backend));
         let client =
             ConnectorClient::new(endpoint, KEY, FRAME, Some(Duration::from_secs(5))).unwrap();
         (client, endpoint)
@@ -509,6 +516,7 @@ mod tests {
     /// A counting backend that reports a plan, as a provider with one would.
     struct PlanBackend {
         inner: Arc<CountingBackend>,
+        provider: &'static str,
         plan: PlanQuotaSnapshot,
     }
 
@@ -517,12 +525,8 @@ mod tests {
             self.inner.ready()
         }
 
-        fn provider(&self) -> &str {
-            self.inner.provider()
-        }
-
-        fn plan_quota(&self) -> PlanQuotaSnapshot {
-            self.plan.clone()
+        fn plan_quota(&self) -> Option<(&str, PlanQuotaSnapshot)> {
+            Some((self.provider, self.plan.clone()))
         }
 
         fn execute(&self, call: &ProviderCall) -> TransportResult {
@@ -545,6 +549,7 @@ mod tests {
         };
         let backend = Arc::new(PlanBackend {
             inner: inner.clone(),
+            provider: "fixture-sse",
             plan: plan.clone(),
         });
         let (client, endpoint) = start_with(backend, &store, vec![caller(CALLER, KEY, 4)]);
@@ -598,6 +603,7 @@ mod tests {
         let inner = CountingBackend::new(true);
         let backend = Arc::new(PlanBackend {
             inner: inner.clone(),
+            provider: "fixture-sse",
             plan: window_plan(1_000, "rejected", now_ms() + 3_600_000),
         });
         let (client, _) = start_with(backend, &store, vec![caller(CALLER, KEY, 4)]);
@@ -610,11 +616,30 @@ mod tests {
     }
 
     #[test]
+    fn serve_rejecting_plan_only_refuses_owning_route() {
+        let store = TestStore::new();
+        let inner = CountingBackend::new(true);
+        let backend = Arc::new(PlanBackend {
+            inner: inner.clone(),
+            provider: "other-provider",
+            plan: window_plan(1_000, "rejected", now_ms() + 3_600_000),
+        });
+        let (client, _) = start_with(backend, &store, vec![caller(CALLER, KEY, 4)]);
+        let admitted = client.execute(&fresh("request-other-plan")).unwrap();
+        assert!(matches!(
+            admitted.disposition,
+            TransportDisposition::Transported { .. }
+        ));
+        assert_eq!(inner.executions.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn serve_admits_a_full_window_the_provider_still_allows() {
         let store = TestStore::new();
         let inner = CountingBackend::new(true);
         let backend = Arc::new(PlanBackend {
             inner: inner.clone(),
+            provider: "fixture-sse",
             plan: window_plan(999, "allowed", now_ms() + 3_600_000),
         });
         let (client, _) = start_with(backend, &store, vec![caller(CALLER, KEY, 4)]);
@@ -743,19 +768,14 @@ mod tests {
         // The wide completion goes straight through the service: serve holds
         // the replay store for as long as it runs, so a second serve cannot
         // open it while the first lives.
-        let mut service = TransportService::open(
-            &store.path,
-            "fixture-sse",
-            vec![caller(CALLER, KEY, 4)],
-            300_000,
-        )
-        .unwrap();
+        let mut service =
+            TransportService::open(&store.path, routes(), vec![caller(CALLER, KEY, 4)], 300_000)
+                .unwrap();
         let envelope =
             crate::envelope::encrypt_invocation(&invocation, &crate::fixtures::security(KEY))
                 .unwrap();
-        let TransportAdmission::Execute(claim) = service
-            .begin(&envelope, now_ms(), &PlanQuotaSnapshot::default(), 1 << 20)
-            .unwrap()
+        let TransportAdmission::Execute(claim) =
+            service.begin(&envelope, now_ms(), None, 1 << 20).unwrap()
         else {
             panic!("a fresh request must execute");
         };
@@ -779,6 +799,7 @@ mod tests {
                 narrowed,
                 vec![caller(CALLER, KEY, 4)],
                 &path,
+                routes(),
                 served,
             )
         });
@@ -1077,7 +1098,7 @@ mod tests {
             ..limits()
         };
         let admissions = vec![admission(CALLER, KEY, 4, bound)];
-        thread::spawn(move || serve(listener, tight, admissions, &path, served));
+        thread::spawn(move || serve(listener, tight, admissions, &path, routes(), served));
         let client =
             ConnectorClient::new(endpoint, KEY, frame, Some(Duration::from_secs(5))).unwrap();
         let reply = client.execute(&invocation).unwrap();
@@ -1127,10 +1148,6 @@ mod tests {
     impl ProviderBackend for SizedBackend {
         fn ready(&self) -> Result<(), &'static str> {
             Ok(())
-        }
-
-        fn provider(&self) -> &str {
-            "fixture-sse"
         }
 
         fn execute(&self, call: &ProviderCall) -> TransportResult {
@@ -1189,21 +1206,16 @@ mod tests {
     /// The encoded size of a result carrying no text, for this request id.
     fn empty_result_len(request_id: &str) -> usize {
         let store = TestStore::new();
-        let mut service = TransportService::open(
-            &store.path,
-            "fixture-sse",
-            vec![caller(CALLER, KEY, 4)],
-            300_000,
-        )
-        .unwrap();
+        let mut service =
+            TransportService::open(&store.path, routes(), vec![caller(CALLER, KEY, 4)], 300_000)
+                .unwrap();
         let envelope = crate::envelope::encrypt_invocation(
             &fresh(request_id),
             &crate::fixtures::security(KEY),
         )
         .unwrap();
-        let TransportAdmission::Execute(claim) = service
-            .begin(&envelope, now_ms(), &PlanQuotaSnapshot::default(), 1 << 20)
-            .unwrap()
+        let TransportAdmission::Execute(claim) =
+            service.begin(&envelope, now_ms(), None, 1 << 20).unwrap()
         else {
             panic!("a fresh request must execute");
         };
@@ -1294,7 +1306,7 @@ mod tests {
             let service = Arc::new(Mutex::new(
                 TransportService::open(
                     &store.path,
-                    "fixture-sse",
+                    routes(),
                     vec![caller(CALLER, KEY, 4)],
                     300_000,
                 )
@@ -1352,7 +1364,7 @@ mod tests {
         let backend = CountingBackend::new(true);
         let path = store.path.clone();
         let served = backend.clone();
-        thread::spawn(move || serve(listener, limits(), admissions, &path, served));
+        thread::spawn(move || serve(listener, limits(), admissions, &path, routes(), served));
         let client =
             ConnectorClient::new(endpoint, KEY, FRAME, Some(Duration::from_secs(5))).unwrap();
         client.execute(&fresh("request-key")).unwrap();

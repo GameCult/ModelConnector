@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use cultcache_rs::{CultCache, DatabaseEntry, SingleFileMessagePackBackingStore};
 use model_connector::{
-    CallerAdmission, CallerConfig, LeaseScope, MIN_PAYLOAD_BYTES, ProviderBackend, ServeError,
-    ServeLimits, ServiceError, TransportService, load_admissions, serve_service,
+    CallerAdmission, CallerConfig, LeaseScope, MIN_PAYLOAD_BYTES, ProviderBackend, ProviderRoutes,
+    ServeError, ServeLimits, ServiceError, TransportService, load_admissions, serve_service,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -589,6 +589,24 @@ pub fn serve_config(path: &Path) -> Result<(), ConfigError> {
     serve_config_with(path, |_| ())
 }
 
+/// Maps every caller's allowed model to the provider tag selected by
+/// `config.auth`. Cut 2 replaces this with the v3 `providers` and `models` tables.
+#[cfg(any(unix, test))]
+fn routes_for(config: &ClaudeConnectorConfig) -> Result<ProviderRoutes, ConfigError> {
+    let provider = match config.auth {
+        ClaudeAuth::OAuthToken => crate::config::PROVIDER,
+        ClaudeAuth::ApiKey => crate::messages::PROVIDER,
+    };
+    ProviderRoutes::new(
+        config
+            .callers
+            .iter()
+            .flat_map(|caller| caller.allowed_models.iter())
+            .map(|model| (model.clone(), provider.to_string())),
+    )
+    .map_err(|error| ConfigError::from(ServeError::Service(error)))
+}
+
 /// [`serve_config`] handing the quota cell to `started` once the meter runs:
 /// a test stands in for lease requests only through here.
 #[cfg(unix)]
@@ -599,6 +617,7 @@ fn serve_config_with(
     let config = load_config(path)?;
     let admissions = readiness_of(&config)?;
     let listen = config.validate()?;
+    let routes = routes_for(&config)?;
     // The CLI backend on a subscription token, the Messages backend on a key.
     let claude = (config.auth == ClaudeAuth::OAuthToken).then(|| {
         Arc::new(ClaudeCodeBackend::new(
@@ -614,7 +633,7 @@ fn serve_config_with(
     let service = Arc::new(Mutex::new(
         TransportService::open(
             &config.replay_store,
-            backend.provider(),
+            routes,
             admissions,
             config.max_expiry_skew_ms,
         )
@@ -844,6 +863,66 @@ mod tests {
         ] {
             assert!(!is_systemd_unit_name(bad), "unexpectedly accepted {bad:?}");
         }
+    }
+
+    #[test]
+    fn routes_for_maps_all_allowed_models_to_configured_provider() {
+        let caller_with = |id: &str, models: &[&str]| CallerConfig {
+            caller_runtime_id: id.to_string(),
+            connection_key_file: PathBuf::from("/tmp/caller.key"),
+            connection_key_epoch: 1,
+            allowed_models: models.iter().map(|model| (*model).to_string()).collect(),
+            max_concurrent_requests: 2,
+            max_payload_bytes: MIN_PAYLOAD_BYTES,
+            max_output_tokens: 4_096,
+        };
+        let mut config = ClaudeConnectorConfig {
+            listen: "127.0.0.1:0".to_string(),
+            replay_store: PathBuf::from("/tmp/replay.cc"),
+            claude_binary: PathBuf::from("/tmp/claude"),
+            claude_binary_sha256: [1; 32],
+            work_dir: PathBuf::from("/tmp/work"),
+            config_dir: PathBuf::from("/tmp/home"),
+            prompt_dir: PathBuf::from("/tmp/prompts"),
+            instance: "persona-a".to_string(),
+            token_credential: "claude-token".to_string(),
+            handle_secret_credential: "claude-handle-secret".to_string(),
+            auth: ClaudeAuth::OAuthToken,
+            deadline_ms: 600_000,
+            max_line_bytes: 4 << 20,
+            max_total_bytes: 64 << 20,
+            stderr_tail_bytes: 8_192,
+            max_frame_bytes: 2 << 20,
+            max_connections: 8,
+            socket_timeout_ms: 10_000,
+            max_expiry_skew_ms: 300_000,
+            callers: vec![
+                caller_with("caller-a", &["claude-haiku-5-5", "claude-sonnet-5-5"]),
+                caller_with("caller-b", &["claude-sonnet-5-5", "claude-opus-5-1"]),
+            ],
+            lease_socket: None,
+            lease_holders: Vec::new(),
+            lease_max_ms: 3_600_000,
+        };
+
+        let oauth_routes = routes_for(&config).unwrap();
+        for model in ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-1"] {
+            assert_eq!(
+                oauth_routes.provider_for(model),
+                Some(crate::config::PROVIDER)
+            );
+        }
+        assert_eq!(oauth_routes.provider_for("unlisted-model"), None);
+
+        config.auth = ClaudeAuth::ApiKey;
+        let api_routes = routes_for(&config).unwrap();
+        for model in ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-1"] {
+            assert_eq!(
+                api_routes.provider_for(model),
+                Some(crate::messages::PROVIDER)
+            );
+        }
+        assert_eq!(api_routes.provider_for("unlisted-model"), None);
     }
 
     #[cfg(unix)]

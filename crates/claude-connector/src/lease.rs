@@ -693,7 +693,11 @@ mod tests {
         let service = Arc::new(Mutex::new(
             TransportService::open(
                 &dir.join("replay.cc"),
-                "claude-code",
+                model_connector::ProviderRoutes::new([(
+                    "model".to_string(),
+                    "claude-code".to_string(),
+                )])
+                .unwrap(),
                 [model_connector::CallerAdmission::new(
                     "lease-test-caller",
                     "lease-test-connection-key",

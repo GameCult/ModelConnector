@@ -37,9 +37,6 @@ impl ProviderBackend for Backend {
     fn ready(&self) -> Result<(), &'static str> {
         Ok(())
     }
-    fn provider(&self) -> &str {
-        "claude-code"
-    }
     fn execute(&self, call: &ProviderCall) -> TransportResult {
         self.seen.lock().unwrap().push(call.request().clone());
         let usage = Usage {
@@ -134,7 +131,8 @@ fn rig(script: Script) -> Rig {
     });
     let served = backend.clone();
     let store = dir.join("replay.cc");
-    thread::spawn(move || serve(listener, limits, vec![admission], &store, served));
+    let routes = ProviderRoutes::new([(MODEL.to_string(), "claude-code".to_string())]).unwrap();
+    thread::spawn(move || serve(listener, limits, vec![admission], &store, routes, served));
     Rig {
         endpoint,
         dir,
@@ -609,7 +607,17 @@ fn t_c0_oauth_still_cli_a_tools_request_is_refused_and_no_child_starts() {
         max_expiry_skew_ms: 300_000,
     };
     let store = dir.join("replay.cc");
-    thread::spawn(move || serve(listener, limits, vec![admission], &store, Arc::new(backend)));
+    let routes = ProviderRoutes::new([(MODEL.to_string(), "claude-code".to_string())]).unwrap();
+    thread::spawn(move || {
+        serve(
+            listener,
+            limits,
+            vec![admission],
+            &store,
+            routes,
+            Arc::new(backend),
+        )
+    });
 
     let mut args = AskArgs {
         endpoint,

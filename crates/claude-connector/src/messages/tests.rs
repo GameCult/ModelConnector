@@ -1054,14 +1054,14 @@ fn the_key_is_in_the_header_only() {
     assert_eq!(seen[0].header("x-api-key"), Some(KEY));
     assert!(!seen[0].body.to_string().contains(KEY));
     assert!(!format!("{events:?} {outcome:?}").contains(KEY));
-    assert_eq!(backend.provider(), "anthropic-messages");
+    assert_eq!(backend.plan_quota(), None);
 }
 
 #[test]
 fn a_call_through_the_serve_loop_reaches_the_caller_as_a_valid_result() {
     use model_connector::{
-        CallerAdmission, ConnectorClient, ServeLimits, TransportDisposition, TransportInvocation,
-        frame_bytes_for_payload, provider_request_sha256, serve,
+        CallerAdmission, ConnectorClient, ProviderRoutes, ServeLimits, TransportDisposition,
+        TransportInvocation, frame_bytes_for_payload, provider_request_sha256, serve,
     };
 
     const FRAME: usize = 2 << 20;
@@ -1099,7 +1099,8 @@ fn a_call_through_the_serve_loop_reaches_the_caller_as_a_valid_result() {
     let store = std::env::temp_dir().join(format!("messages-serve-{}.cc", std::process::id()));
     let _ = std::fs::remove_file(&store);
     let frame = limits.max_frame_bytes;
-    thread::spawn(move || serve(listener, limits, vec![admission], &store, backend));
+    let routes = ProviderRoutes::new([(MODEL.to_string(), PROVIDER.to_string())]).unwrap();
+    thread::spawn(move || serve(listener, limits, vec![admission], &store, routes, backend));
 
     let mut asked = request();
     asked.tools = vec![weather_tool()];

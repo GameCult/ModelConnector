@@ -93,7 +93,7 @@ impl TransportService {
         if busy {
             return Ok(LeaseAdmission::Refused(LeaseRefusal::Busy));
         }
-        if provider_rejects(plan, now_unix_ms) {
+        if plan_rejects(plan, now_unix_ms) {
             return Ok(LeaseAdmission::Refused(LeaseRefusal::ProviderRejected));
         }
         self.leases.insert(
@@ -131,7 +131,7 @@ mod tests {
     fn open(store: &TestStore) -> TransportService {
         TransportService::open(
             &store.path,
-            "fixture-sse",
+            crate::fixtures::routes(),
             [
                 CallerAdmission::new(CALLER, KEY, 1, ["gpt-5.4".to_string()], 1, 65_536, 32_768)
                     .unwrap(),
@@ -347,8 +347,9 @@ mod tests {
                 &security(KEY),
             )
             .unwrap();
-            let TransportAdmission::Reply(reply) =
-                service.begin(&sealed, now, plan, 1 << 20).unwrap()
+            let TransportAdmission::Reply(reply) = service
+                .begin(&sealed, now, Some(("fixture-sse", plan)), 1 << 20)
+                .unwrap()
             else {
                 return None;
             };
@@ -461,7 +462,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            service.begin(&sealed, NOW, &none(), 1 << 20).unwrap(),
+            service.begin(&sealed, NOW, None, 1 << 20).unwrap(),
             TransportAdmission::Execute(_)
         ));
         // And a call in flight does not make the caller busy for a lease.

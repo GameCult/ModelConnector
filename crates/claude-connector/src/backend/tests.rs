@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use model_connector::{
-    CallerAdmission, PlanQuotaSnapshot, ReasoningEffort, StopReason, ToolDefinition,
-    TransportAdmission, TransportDisposition, TransportInvocation, TransportKey, TransportReceipt,
-    TransportService, decrypt_result, encrypt_invocation,
+    CallerAdmission, PlanQuotaSnapshot, ProviderRoutes, ReasoningEffort, StopReason,
+    ToolDefinition, TransportAdmission, TransportDisposition, TransportInvocation, TransportKey,
+    TransportReceipt, TransportService, decrypt_result, encrypt_invocation,
 };
 
 use super::*;
@@ -480,8 +480,13 @@ impl Door {
             )
             .unwrap()
         });
+        let routes = ProviderRoutes::new([
+            (MODEL.to_string(), PROVIDER.to_string()),
+            (OTHER_MODEL.to_string(), PROVIDER.to_string()),
+        ])
+        .unwrap();
         let service =
-            TransportService::open(&dir.join("replay.cc"), PROVIDER, callers, 5_000).unwrap();
+            TransportService::open(&dir.join("replay.cc"), routes, callers, 5_000).unwrap();
         Self { dir, service }
     }
 
@@ -500,11 +505,7 @@ impl Door {
         let key = TransportKey::from_connection_secret(&format!("{caller}-key")).unwrap();
         let invocation = TransportInvocation::new(caller, 2_000, [7; 32], request).unwrap();
         let envelope = encrypt_invocation(&invocation, &key).unwrap();
-        match self
-            .service
-            .begin(&envelope, 1_000, &PlanQuotaSnapshot::default(), FRAME)
-            .unwrap()
-        {
+        match self.service.begin(&envelope, 1_000, None, FRAME).unwrap() {
             TransportAdmission::Execute(claim) => (*claim, invocation),
             TransportAdmission::Reply(_) => panic!("the door answered instead of admitting"),
         }
@@ -1961,11 +1962,6 @@ fn pin_is_checked_before_every_spawn() {
     assert_eq!(rig.spawns(), 2);
 }
 
-#[test]
-fn the_provider_tag_is_claude_code() {
-    assert_eq!(rig(vec![]).backend.provider(), "claude-code");
-}
-
 // ---- the session store ----
 
 #[test]
@@ -2117,7 +2113,12 @@ fn only_the_structured_output_tool_is_allowed_and_only_when_a_schema_was_sent() 
 }
 
 fn quota_of(rig: &Rig) -> model_connector::PlanQuotaSnapshot {
-    rig.backend.plan_quota()
+    let (provider, snapshot) = rig
+        .backend
+        .plan_quota()
+        .expect("claude-code reports a plan");
+    assert_eq!(provider, PROVIDER);
+    snapshot
 }
 
 /// The windows with their observation stamps zeroed, for comparing readings.

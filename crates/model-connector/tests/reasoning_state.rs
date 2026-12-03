@@ -42,10 +42,6 @@ impl ProviderBackend for RecordingBackend {
         Ok(())
     }
 
-    fn provider(&self) -> &str {
-        PROVIDER
-    }
-
     fn execute(&self, call: &ProviderCall) -> TransportResult {
         self.executions.fetch_add(1, Ordering::SeqCst);
         self.seen.lock().unwrap().push(call.request().clone());
@@ -114,7 +110,9 @@ fn start_with(backend: Arc<dyn ProviderBackend>, max_concurrent: usize) -> Conne
         socket_timeout_ms: 5_000,
         max_expiry_skew_ms: 300_000,
     };
-    thread::spawn(move || serve(listener, limits, vec![admission], &store, backend));
+    let routes =
+        ProviderRoutes::new([("claude-opus-4-5".to_string(), PROVIDER.to_string())]).unwrap();
+    thread::spawn(move || serve(listener, limits, vec![admission], &store, routes, backend));
     ConnectorClient::new(endpoint, KEY, FRAME, Some(Duration::from_secs(5))).unwrap()
 }
 
@@ -277,10 +275,6 @@ struct TamperingBackend {
 impl ProviderBackend for TamperingBackend {
     fn ready(&self) -> Result<(), &'static str> {
         Ok(())
-    }
-
-    fn provider(&self) -> &str {
-        PROVIDER
     }
 
     fn execute(&self, call: &ProviderCall) -> TransportResult {

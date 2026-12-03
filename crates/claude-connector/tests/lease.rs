@@ -18,7 +18,9 @@ use claude_connector::{
     LeaseRequest, LeaseUsageReadoutRequest, PeerUnit, PeerUnits, QuotaCell, TokenSource,
     decode_frame, encode_frame, serve_leases,
 };
-use model_connector::{CallerAdmission, LeaseScope, PlanQuota, TransportService, UsageReadout};
+use model_connector::{
+    CallerAdmission, LeaseScope, PlanQuota, ProviderRoutes, TransportService, UsageReadout,
+};
 use zeroize::Zeroizing;
 
 const CALLER: &str = "eureka";
@@ -256,7 +258,7 @@ fn start(setup: Setup) -> Harness {
     let service = Arc::new(Mutex::new(
         TransportService::open(
             &dir.join("replay.cc"),
-            "claude-code",
+            ProviderRoutes::new([(MODEL.to_string(), "claude-code".to_string())]).unwrap(),
             [CallerAdmission::new(
                 CALLER,
                 "lease-test-connection-key",
