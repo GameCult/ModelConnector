@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use model_connector::{
-    CallerAdmission, PlanQuotaSnapshot, ProviderRoutes, ReasoningEffort, StopReason,
-    ToolDefinition, TransportAdmission, TransportDisposition, TransportInvocation, TransportKey,
-    TransportReceipt, TransportService, decrypt_result, encrypt_invocation,
+    CallerAdmission, ProviderRoutes, ReasoningEffort, StopReason, ToolDefinition,
+    TransportAdmission, TransportDisposition, TransportInvocation, TransportKey, TransportReceipt,
+    TransportService, decrypt_result, encrypt_invocation,
 };
 
 use super::*;
