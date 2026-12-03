@@ -11,7 +11,7 @@ use claude_connector::{
     OutputSchemaSupport, ProviderEntry, ProviderWire, load_config, write_config,
 };
 use cultcache_rs::{CultCache, DatabaseEntry, SingleFileMessagePackBackingStore};
-use model_connector::{CallerConfig, LeaseScope, MAX_IDENTITY_BYTES};
+use model_connector::{CallerConfig, LeaseScope, MAX_IDENTITY_BYTES, ReasoningEffort};
 
 const OPUS: &str = "claude-opus-5-1";
 const HAIKU: &str = "claude-haiku-5-5";
@@ -262,6 +262,7 @@ fn v3_validation_refuses_invalid_providers_models_and_urls() {
         "http://[fe80::1]:8080",
         "ftp://api.example.com",
         "https://user:pass@api.example.com",
+        "https://a@b.example.com/v1",
         "https://api.example.com?foo=bar",
         "https://api.example.com#frag",
         "https://api.example.com ",
@@ -270,6 +271,24 @@ fn v3_validation_refuses_invalid_providers_models_and_urls() {
         "https://api.example.com//v1",
         "https://",
         "",
+        "https://api.example.com:+80",
+        "http://127.0.0.1:+8080",
+        "https://[::1]:+80",
+        "https://api.example.com:0",
+        "http://127.0.0.1:0",
+        "https://[::1]:0",
+        "https://api.example.com:",
+        "https://api.example.com:99999",
+        "https://api.example.com/v1 x",
+        "https://api.example.com/v1\x00",
+        "https://api.example.com/v1?x=1",
+        "https://api.example.com/v1#frag",
+        "https://api.example.com/v1\\x",
+        "https://.a.test",
+        "https://a.test.",
+        "https://a..b.test",
+        "https://a_b.test",
+        "https://[::1",
     ] {
         let mut config = valid();
         config
@@ -370,7 +389,7 @@ fn v3_validation_refuses_invalid_providers_models_and_urls() {
     ));
     assert_eq!(refused(&oversized_model), "model_id");
 
-    // Empty providers, empty models, duplicate ids, untrimmed upstream/efforts refused.
+    // Empty providers, empty models, duplicate ids, empty/whitespace ids, untrimmed upstream/efforts/unset_effort, meter_model, and zero HTTP limits refused.
     let mut empty_providers = valid();
     empty_providers.providers.clear();
     assert_eq!(refused(&empty_providers), "providers");
@@ -379,9 +398,96 @@ fn v3_validation_refuses_invalid_providers_models_and_urls() {
     empty_models.models.clear();
     assert_eq!(refused(&empty_models), "models");
 
-    let mut untrimmed_effort = valid();
-    untrimmed_effort.models[0].efforts.low = Some(" low".to_string());
-    assert_eq!(refused(&untrimmed_effort), "efforts");
+    let mut dup_provider = valid();
+    dup_provider.providers.push(http_provider(
+        "claude-code",
+        "https://api.example.com",
+        Some("k-dup-provider"),
+    ));
+    assert_eq!(refused(&dup_provider), "providers");
+
+    let mut dup_model = valid();
+    dup_model.models.push(model_row(HAIKU, "claude-code"));
+    assert_eq!(refused(&dup_model), "models");
+
+    for bad_id in ["", " ", " p", "p "] {
+        let mut bad_provider = valid();
+        bad_provider.providers.push(http_provider(
+            bad_id,
+            "https://api.example.com",
+            Some("k-bad-provider"),
+        ));
+        assert_eq!(refused(&bad_provider), "provider_id", "{bad_id:?}");
+
+        let mut bad_model = valid();
+        bad_model.models.push(model_row(bad_id, "claude-code"));
+        assert_eq!(refused(&bad_model), "model_id", "{bad_id:?}");
+    }
+
+    for bad_upstream in ["", " ", " u", "u "] {
+        let mut bad = valid();
+        bad.models[0].upstream = bad_upstream.to_string();
+        assert_eq!(refused(&bad), "upstream", "{bad_upstream:?}");
+    }
+
+    for bad_unset in ["", " ", " none", "none "] {
+        let mut bad = valid();
+        bad.models[0].unset_effort = Some(bad_unset.to_string());
+        assert_eq!(refused(&bad), "unset_effort", "{bad_unset:?}");
+    }
+    let mut valid_unset = valid();
+    valid_unset.models[0].unset_effort = Some("none".to_string());
+    assert!(valid_unset.validate().is_ok());
+
+    for edit in [
+        |m: &mut ModelRow| m.efforts.low = Some(" low".to_string()),
+        |m: &mut ModelRow| m.efforts.medium = Some(" medium".to_string()),
+        |m: &mut ModelRow| m.efforts.high = Some("high ".to_string()),
+        |m: &mut ModelRow| m.efforts.max = Some("".to_string()),
+    ] {
+        let mut untrimmed_effort = valid();
+        edit(&mut untrimmed_effort.models[0]);
+        assert_eq!(refused(&untrimmed_effort), "efforts");
+    }
+
+    let mut with_meter_model = valid();
+    with_meter_model.providers.push(http_provider(
+        "remote",
+        "https://api.example.com",
+        Some("k-remote"),
+    ));
+    with_meter_model.models = vec![model_row(HAIKU, "remote"), model_row(OPUS, "remote")];
+    if let ProviderWire::ClaudeCodeCli { meter_model, .. } = &mut with_meter_model.providers[0].wire
+    {
+        *meter_model = Some(HAIKU.to_string());
+    }
+    assert!(with_meter_model.validate().is_ok());
+
+    for bad_meter in ["", " ", " m", "m "] {
+        let mut bad = valid();
+        if let ProviderWire::ClaudeCodeCli { meter_model, .. } = &mut bad.providers[0].wire {
+            *meter_model = Some(bad_meter.to_string());
+        }
+        assert_eq!(refused(&bad), "meter_model", "{bad_meter:?}");
+    }
+
+    for (deadline_ms, max_response_bytes) in [(0, 64 << 20), (600_000, 0)] {
+        let mut bad = valid();
+        bad.providers.push(ProviderEntry {
+            id: "http-zero".to_string(),
+            credential: Some("k-http-zero".to_string()),
+            wire: ProviderWire::AnthropicMessages {
+                base_url: "https://api.example.com".to_string(),
+                deadline_ms,
+                max_response_bytes,
+            },
+        });
+        assert_eq!(
+            refused(&bad),
+            "http limits",
+            "deadline_ms={deadline_ms} max_response_bytes={max_response_bytes}"
+        );
+    }
 }
 
 #[test]
@@ -396,6 +502,78 @@ fn caller_bounds_are_required_nonzero() {
         edit(&mut config);
         assert_eq!(refused(&config), "caller bounds");
     }
+}
+
+#[test]
+fn cli_child_limits_are_bounded() {
+    let bad_edits: [fn(&mut ProviderWire); 4] = [
+        |w| {
+            if let ProviderWire::ClaudeCodeCli { deadline_ms, .. } = w {
+                *deadline_ms = 0;
+            }
+        },
+        |w| {
+            if let ProviderWire::ClaudeCodeCli { max_line_bytes, .. } = w {
+                *max_line_bytes = 0;
+            }
+        },
+        |w| {
+            if let ProviderWire::ClaudeCodeCli {
+                max_line_bytes,
+                max_total_bytes,
+                ..
+            } = w
+            {
+                *max_line_bytes = 1024;
+                *max_total_bytes = 1023;
+            }
+        },
+        |w| {
+            if let ProviderWire::ClaudeCodeCli {
+                stderr_tail_bytes, ..
+            } = w
+            {
+                *stderr_tail_bytes = 0;
+            }
+        },
+    ];
+    for edit in bad_edits {
+        let mut config = valid();
+        edit(&mut config.providers[0].wire);
+        assert_eq!(refused(&config), "child limits");
+    }
+
+    let mut equal_total = valid();
+    if let ProviderWire::ClaudeCodeCli {
+        max_line_bytes,
+        max_total_bytes,
+        ..
+    } = &mut equal_total.providers[0].wire
+    {
+        *max_line_bytes = 1024;
+        *max_total_bytes = 1024;
+    }
+    assert!(equal_total.validate().is_ok());
+}
+
+#[test]
+fn effort_map_get_returns_configured_wire_values() {
+    let populated = EffortMap {
+        low: Some("l".to_string()),
+        medium: Some("m".to_string()),
+        high: Some("h".to_string()),
+        max: Some("x".to_string()),
+    };
+    assert_eq!(populated.get(ReasoningEffort::Low), Some("l"));
+    assert_eq!(populated.get(ReasoningEffort::Medium), Some("m"));
+    assert_eq!(populated.get(ReasoningEffort::High), Some("h"));
+    assert_eq!(populated.get(ReasoningEffort::Max), Some("x"));
+
+    let empty = EffortMap::default();
+    assert_eq!(empty.get(ReasoningEffort::Low), None);
+    assert_eq!(empty.get(ReasoningEffort::Medium), None);
+    assert_eq!(empty.get(ReasoningEffort::High), None);
+    assert_eq!(empty.get(ReasoningEffort::Max), None);
 }
 
 #[test]
@@ -586,6 +764,9 @@ fn config_init_writes_the_flags_into_the_document() {
     assert_eq!(config.providers[0].id, "claude-code");
     assert_eq!(config.models.len(), 1);
     assert_eq!(config.models[0].id, HAIKU);
+    assert_eq!(config.models[0].forced_tool_choice, ForcedToolChoice::Never);
+    assert_eq!(config.models[0].output_schema, OutputSchemaSupport::Native);
+    assert!(!config.models[0].strict_tools);
     assert_eq!(config.callers[0].allowed_models, [HAIKU]);
     assert!(matches!(
         config.providers[0].wire,
@@ -719,6 +900,7 @@ fn config_add_provider_and_add_model_append_and_validate() {
     assert_eq!(loaded.providers[1].id, "local-stub");
     assert_eq!(loaded.providers[1].credential, None);
     assert_eq!(loaded.models.len(), 2);
+    assert!(!loaded.models[0].strict_tools);
     assert_eq!(loaded.models[1].id, "deepseek-flash");
     assert_eq!(loaded.models[1].provider, "local-stub");
     assert_eq!(loaded.models[1].upstream, "deepseek-chat");
@@ -777,6 +959,24 @@ fn config_add_provider_and_add_model_append_and_validate() {
             "native",
             "--strict-tools",
             "false",
+        ],
+        // Invalid bool flag refused.
+        vec![
+            "config",
+            "add-model",
+            p,
+            "--model",
+            "m-bad-bool",
+            "--provider",
+            "local-stub",
+            "--upstream",
+            "u",
+            "--forced-tool-choice",
+            "never",
+            "--output-schema",
+            "native",
+            "--strict-tools",
+            "maybe",
         ],
     ] {
         let out = run(&bad_args);
