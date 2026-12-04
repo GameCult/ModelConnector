@@ -9,6 +9,7 @@ mod config;
 mod credential;
 mod daemon;
 mod handle;
+mod http;
 mod launch;
 #[cfg(target_os = "linux")]
 mod lease;
@@ -16,6 +17,7 @@ mod lease;
 pub mod lease_run;
 mod messages;
 mod meter;
+mod openai_chat;
 mod process;
 mod quota;
 mod router;
@@ -43,6 +45,7 @@ pub use lease::{
     PeerUnits, decode_frame, encode_frame, peer_credentials, serve_leases, user_uid,
 };
 pub use messages::{MessagesBackend, MessagesConfig};
+pub use openai_chat::{OpenAiChatBackend, OpenAiChatConfig};
 #[cfg(unix)]
 pub use process::StdProcessPort;
 pub use process::{ProcessPort, RunningChild, StdoutRead};

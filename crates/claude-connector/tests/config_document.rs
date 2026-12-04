@@ -351,19 +351,87 @@ fn v3_validation_refuses_invalid_providers_models_and_urls() {
     });
     assert_eq!(refused(&two_cli), "providers");
 
-    // OpenAiChat entry refused until Cut 3.
-    let mut openai = valid();
-    openai.providers.push(ProviderEntry {
+    // Valid keyed HTTPS and keyless loopback OpenAiChat entries pass validate().
+    let mut oai_https = valid();
+    oai_https.providers.push(ProviderEntry {
         id: "deepseek".to_string(),
         credential: Some("ds-key".to_string()),
         wire: ProviderWire::OpenAiChat {
             base_url: "https://api.deepseek.com".to_string(),
-            strict_unsupported: vec!["minLength".to_string()],
+            strict_unsupported: vec!["minLength".to_string(), "maxItems".to_string()],
             deadline_ms: 600_000,
             max_response_bytes: 64 << 20,
         },
     });
-    assert_eq!(refused(&openai), "providers");
+    assert!(oai_https.validate().is_ok());
+
+    let mut oai_loopback = valid();
+    oai_loopback.providers.push(ProviderEntry {
+        id: "local-oai".to_string(),
+        credential: None,
+        wire: ProviderWire::OpenAiChat {
+            base_url: "http://127.0.0.1:8080/v1".to_string(),
+            strict_unsupported: Vec::new(),
+            deadline_ms: 60_000,
+            max_response_bytes: 16 << 20,
+        },
+    });
+    assert!(oai_loopback.validate().is_ok());
+
+    // OpenAiChat validation refuses bad base_url, keyless non-loopback, zero HTTP limits, and empty/untrimmed strict_unsupported.
+    let mut oai_bad_url = valid();
+    oai_bad_url.providers.push(ProviderEntry {
+        id: "deepseek".to_string(),
+        credential: Some("ds-key".to_string()),
+        wire: ProviderWire::OpenAiChat {
+            base_url: "http://api.deepseek.com".to_string(),
+            strict_unsupported: Vec::new(),
+            deadline_ms: 600_000,
+            max_response_bytes: 64 << 20,
+        },
+    });
+    assert_eq!(refused(&oai_bad_url), "base_url");
+
+    let mut oai_keyless_remote = valid();
+    oai_keyless_remote.providers.push(ProviderEntry {
+        id: "deepseek".to_string(),
+        credential: None,
+        wire: ProviderWire::OpenAiChat {
+            base_url: "https://api.deepseek.com".to_string(),
+            strict_unsupported: Vec::new(),
+            deadline_ms: 600_000,
+            max_response_bytes: 64 << 20,
+        },
+    });
+    assert_eq!(refused(&oai_keyless_remote), "credential");
+
+    let mut oai_zero_limit = valid();
+    oai_zero_limit.providers.push(ProviderEntry {
+        id: "deepseek".to_string(),
+        credential: Some("ds-key".to_string()),
+        wire: ProviderWire::OpenAiChat {
+            base_url: "https://api.deepseek.com".to_string(),
+            strict_unsupported: Vec::new(),
+            deadline_ms: 0,
+            max_response_bytes: 64 << 20,
+        },
+    });
+    assert_eq!(refused(&oai_zero_limit), "http limits");
+
+    for bad_kw in ["", " ", " minLength", "minLength "] {
+        let mut oai_bad_kw = valid();
+        oai_bad_kw.providers.push(ProviderEntry {
+            id: "deepseek".to_string(),
+            credential: Some("ds-key".to_string()),
+            wire: ProviderWire::OpenAiChat {
+                base_url: "https://api.deepseek.com".to_string(),
+                strict_unsupported: vec![bad_kw.to_string()],
+                deadline_ms: 600_000,
+                max_response_bytes: 64 << 20,
+            },
+        });
+        assert_eq!(refused(&oai_bad_kw), "strict_unsupported");
+    }
 
     // Reserved stand-in provider id and oversized ids refused.
     let mut stand_in = valid();
@@ -912,22 +980,75 @@ fn config_add_provider_and_add_model_append_and_validate() {
     assert_eq!(loaded.models[1].output_schema, OutputSchemaSupport::None);
     assert!(loaded.models[1].strict_tools);
 
+    let added_oai = run(&[
+        "config",
+        "add-provider",
+        p,
+        "--provider",
+        "ds",
+        "--wire",
+        "openai-chat",
+        "--base-url",
+        "https://api.deepseek.com",
+        "--credential",
+        "ds-cred",
+        "--strict-unsupported",
+        "minLength",
+        "--strict-unsupported",
+        "maxItems",
+    ]);
+    assert!(added_oai.status.success(), "{added_oai:?}");
+
+    let added_oai_model = run(&[
+        "config",
+        "add-model",
+        p,
+        "--model",
+        "ds-chat",
+        "--provider",
+        "ds",
+        "--upstream",
+        "deepseek-chat",
+        "--unset-effort",
+        "none",
+        "--forced-tool-choice",
+        "without-thinking",
+        "--output-schema",
+        "none",
+        "--strict-tools",
+        "true",
+    ]);
+    assert!(added_oai_model.status.success(), "{added_oai_model:?}");
+
+    let loaded_oai = load_config(&config_path).unwrap();
+    assert_eq!(loaded_oai.providers.len(), 3);
+    assert_eq!(
+        loaded_oai.providers[2],
+        ProviderEntry {
+            id: "ds".to_string(),
+            credential: Some("ds-cred".to_string()),
+            wire: ProviderWire::OpenAiChat {
+                base_url: "https://api.deepseek.com".to_string(),
+                strict_unsupported: vec!["minLength".to_string(), "maxItems".to_string()],
+                deadline_ms: 600_000,
+                max_response_bytes: 64 << 20,
+            },
+        }
+    );
+
+    let creds = scratch.path("creds");
+    std::fs::create_dir_all(&creds).unwrap();
+    std::fs::write(creds.join("cred-one"), "k1").unwrap();
+    std::fs::write(creds.join("ds-cred"), "k2").unwrap();
+    let check_ok = Command::new(env!("CARGO_BIN_EXE_claude-connector"))
+        .args(["config", "check", p])
+        .env("CREDENTIALS_DIRECTORY", &creds)
+        .output()
+        .unwrap();
+    assert!(check_ok.status.success(), "{check_ok:?}");
+
     let before_invalid = std::fs::read(&config_path).unwrap();
     for bad_args in [
-        // OpenAiChat refused until Cut 3.
-        vec![
-            "config",
-            "add-provider",
-            p,
-            "--provider",
-            "ds",
-            "--wire",
-            "openai-chat",
-            "--base-url",
-            "https://api.deepseek.com",
-            "--credential",
-            "ds-cred",
-        ],
         // Duplicate credential refused.
         vec![
             "config",

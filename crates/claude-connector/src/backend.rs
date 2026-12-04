@@ -167,7 +167,7 @@ impl ClaudeCodeBackend {
             );
         }
         if request.tool_choice == ToolChoice::Required
-            && !row.allows_forced_tool_choice(effort.is_some())
+            && !row.allows_forced_tool_choice(ModelRow::thinking_active(effort))
         {
             return failed(
                 FailureKind::InvalidRequest,

@@ -18,8 +18,6 @@ use model_connector::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-#[cfg(unix)]
-use crate::MessagesConfig;
 use crate::backend::readiness;
 use crate::credential::{CredentialTokenSource, TokenSource, credential_ready};
 #[cfg(target_os = "linux")]
@@ -33,6 +31,8 @@ use crate::unit::SystemdUnits;
 use crate::{
     ClaudeCodeConfig, ClaudeCodeLimits, ModelRow, ProviderEntry, ProviderWire, StderrSink,
 };
+#[cfg(unix)]
+use crate::{MessagesConfig, OpenAiChatConfig};
 
 const CONFIG_KEY: &str = "runtime";
 
@@ -195,8 +195,22 @@ impl ClaudeConnectorConfig {
                         return Err(ConfigError::Invalid("http limits"));
                     }
                 }
-                ProviderWire::OpenAiChat { .. } => {
-                    return Err(ConfigError::Invalid("providers"));
+                ProviderWire::OpenAiChat {
+                    base_url,
+                    strict_unsupported,
+                    deadline_ms,
+                    max_response_bytes,
+                } => {
+                    let is_loopback = validate_base_url(base_url)?;
+                    if !is_loopback && entry.credential.is_none() {
+                        return Err(ConfigError::Invalid("credential"));
+                    }
+                    if *deadline_ms == 0 || *max_response_bytes == 0 {
+                        return Err(ConfigError::Invalid("http limits"));
+                    }
+                    if strict_unsupported.iter().any(|kw| !is_trimmed_nonempty(kw)) {
+                        return Err(ConfigError::Invalid("strict_unsupported"));
+                    }
                 }
                 ProviderWire::ClaudeCodeCli {
                     binary,
@@ -456,6 +470,27 @@ pub(crate) fn messages_config_for(entry: &ProviderEntry) -> Option<MessagesConfi
     })
 }
 
+#[cfg(unix)]
+pub(crate) fn openai_chat_config_for(entry: &ProviderEntry) -> Option<OpenAiChatConfig> {
+    let ProviderWire::OpenAiChat {
+        base_url,
+        strict_unsupported,
+        deadline_ms,
+        max_response_bytes,
+    } = &entry.wire
+    else {
+        return None;
+    };
+    Some(OpenAiChatConfig {
+        provider_id: entry.id.clone(),
+        base_url: base_url.clone(),
+        key_credential: entry.credential.clone(),
+        strict_unsupported: strict_unsupported.clone(),
+        deadline: Duration::from_millis(*deadline_ms),
+        max_response_bytes: *max_response_bytes,
+    })
+}
+
 /// A systemd service unit name: `name.service` or `name@instance.service`.
 fn is_systemd_unit_name(text: &str) -> bool {
     if text.len() > 256 {
@@ -685,7 +720,7 @@ fn entry_readiness(entry: &ProviderEntry, creds_dir: Option<&Path>) -> Result<()
                 }
             })
         }
-        ProviderWire::AnthropicMessages { .. } => {
+        ProviderWire::AnthropicMessages { .. } | ProviderWire::OpenAiChat { .. } => {
             if let Some(credential) = &entry.credential {
                 let source = token_source_in(creds_dir, credential, "credential");
                 credential_ready(source.as_ref()).map_err(|field| ConfigError::UnusableEntry {
@@ -695,7 +730,6 @@ fn entry_readiness(entry: &ProviderEntry, creds_dir: Option<&Path>) -> Result<()
             }
             Ok(())
         }
-        ProviderWire::OpenAiChat { .. } => Err(ConfigError::Invalid("providers")),
     }
 }
 
@@ -1038,6 +1072,7 @@ mod tests {
     #[cfg(unix)]
     struct SeenHttp {
         x_api_key: Option<String>,
+        authorization: Option<String>,
         body: serde_json::Value,
     }
 
@@ -1086,17 +1121,21 @@ mod tests {
                 }
                 let end = header_end.unwrap_or(buf.len());
                 let headers = String::from_utf8_lossy(&buf[..end]);
-                let x_api_key = headers.lines().skip(1).find_map(|line| {
-                    let (k, v) = line.split_once(':')?;
-                    k.eq_ignore_ascii_case("x-api-key")
-                        .then(|| v.trim().to_string())
-                });
+                let header = |name: &str| {
+                    headers.lines().skip(1).find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                    })
+                };
+                let x_api_key = header("x-api-key");
+                let authorization = header("authorization");
                 let body: serde_json::Value =
                     serde_json::from_slice(&buf[end..end + content_len]).unwrap();
-                seen_clone
-                    .lock()
-                    .unwrap()
-                    .push(SeenHttp { x_api_key, body });
+                seen_clone.lock().unwrap().push(SeenHttp {
+                    x_api_key,
+                    authorization,
+                    body,
+                });
                 let payload = response_json.to_string();
                 let _ = write!(
                     stream,
@@ -2063,6 +2102,305 @@ mod tests {
             ConfigError::UnusableEntry { ref id, field: "credential" }
                 if id == "provider-two"
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn openai_chat_serve_routes_isolates_state_and_checks_readiness() {
+        const SECRET_OAI: &str = "sk-canary-oai-daemon-3333";
+        const SECRET_MSG: &str = "sk-canary-msg-daemon-4444";
+
+        let _env_guard = CREDENTIALS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let dir =
+            std::env::temp_dir().join(format!("claude-connector-oai-serve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let creds = dir.join("creds");
+        std::fs::create_dir_all(&creds).unwrap();
+        std::fs::write(creds.join("oai-cred"), SECRET_OAI).unwrap();
+        std::fs::write(creds.join("msg-cred"), SECRET_MSG).unwrap();
+        let key_file = dir.join("caller.key");
+        let caller_secret = "m".repeat(48);
+        std::fs::write(&key_file, &caller_secret).unwrap();
+
+        let (url_keyed, seen_keyed) = spawn_http_mock(vec![
+            serde_json::json!({
+                "id": "oai_k_1",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "reasoning_content": "oai reasoning",
+                        "tool_calls": [{
+                            "id": "call_oai_1",
+                            "type": "function",
+                            "function": {"name": "lookup", "arguments": "{\"q\":\"x\"}"}
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3}
+            }),
+            serde_json::json!({
+                "id": "oai_k_2",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "replayed ok"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 2}
+            }),
+        ]);
+        let (url_local, seen_local) = spawn_http_mock(vec![serde_json::json!({
+            "id": "oai_l_1",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "local ok"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 2}
+        })]);
+        let (url_msg, seen_msg) = spawn_http_mock(vec![serde_json::json!({
+            "id": "msg_1",
+            "content": [
+                {"type": "thinking", "thinking": "msg thought", "signature": "sig-msg"},
+                {"type": "text", "text": "msg ok"}
+            ],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 4, "output_tokens": 2}
+        })]);
+
+        let model_row = |id: &str, provider: &str, upstream: &str| ModelRow {
+            id: id.to_string(),
+            provider: provider.to_string(),
+            upstream: upstream.to_string(),
+            ..test_model(id, provider)
+        };
+
+        let config = ClaudeConnectorConfig {
+            listen: "127.0.0.1:0".to_string(),
+            replay_store: dir.join("replay.cc"),
+            max_frame_bytes: 2 << 20,
+            max_connections: 8,
+            socket_timeout_ms: 10_000,
+            max_expiry_skew_ms: 300_000,
+            providers: vec![
+                ProviderEntry {
+                    id: "oai-keyed".to_string(),
+                    credential: Some("oai-cred".to_string()),
+                    wire: ProviderWire::OpenAiChat {
+                        base_url: format!("{url_keyed}/v1"),
+                        strict_unsupported: vec!["minLength".to_string()],
+                        deadline_ms: 60_000,
+                        max_response_bytes: 16 << 20,
+                    },
+                },
+                ProviderEntry {
+                    id: "oai-local".to_string(),
+                    credential: None,
+                    wire: ProviderWire::OpenAiChat {
+                        base_url: format!("{url_local}/v1"),
+                        strict_unsupported: vec![],
+                        deadline_ms: 60_000,
+                        max_response_bytes: 16 << 20,
+                    },
+                },
+                ProviderEntry {
+                    id: "msg-entry".to_string(),
+                    credential: Some("msg-cred".to_string()),
+                    wire: ProviderWire::AnthropicMessages {
+                        base_url: url_msg,
+                        deadline_ms: 60_000,
+                        max_response_bytes: 16 << 20,
+                    },
+                },
+            ],
+            models: vec![
+                model_row("model-oai-keyed", "oai-keyed", "deepseek-chat"),
+                model_row("model-oai-local", "oai-local", "local-model"),
+                model_row("model-msg", "msg-entry", "claude-upstream"),
+            ],
+            callers: vec![CallerConfig {
+                caller_runtime_id: "caller-oai".to_string(),
+                connection_key_file: key_file,
+                connection_key_epoch: 1,
+                allowed_models: vec![
+                    "model-oai-keyed".to_string(),
+                    "model-oai-local".to_string(),
+                    "model-msg".to_string(),
+                ],
+                max_concurrent_requests: 4,
+                max_payload_bytes: 1 << 20,
+                max_output_tokens: 32_768,
+            }],
+            lease_socket: None,
+            lease_holders: Vec::new(),
+            lease_max_ms: 3_600_000,
+        };
+
+        // Readiness check fails naming `oai-keyed` when its credential is empty and never leaks secret.
+        std::fs::write(creds.join("oai-cred"), "").unwrap();
+        let bad_ready = readiness_of_in(&config, Some(&creds))
+            .map(drop)
+            .unwrap_err();
+        let rendered = format!("{bad_ready} {bad_ready:?}");
+        assert!(
+            matches!(
+                bad_ready,
+                ConfigError::UnusableEntry { ref id, field: "credential" }
+                    if id == "oai-keyed"
+            ),
+            "{rendered}"
+        );
+        assert!(!rendered.contains(SECRET_OAI), "{rendered}");
+        assert!(!rendered.contains(SECRET_MSG), "{rendered}");
+        std::fs::write(creds.join("oai-cred"), SECRET_OAI).unwrap();
+        assert!(readiness_of_in(&config, Some(&creds)).is_ok());
+
+        let cfg_path = dir.join("connector.cc");
+        write_config(&cfg_path, &config).unwrap();
+        // SAFETY: guarded by CREDENTIALS_ENV_LOCK across all in-process tests touching CREDENTIALS_DIRECTORY.
+        unsafe { std::env::set_var("CREDENTIALS_DIRECTORY", &creds) };
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let cfg_thread = cfg_path.clone();
+        std::thread::spawn(move || {
+            let _ = serve_bound_with(
+                &cfg_thread,
+                |addr| {
+                    let _ = addr_tx.send(addr);
+                },
+                |_| (),
+            );
+        });
+        let endpoint = addr_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let client = model_connector::ConnectorClient::new(
+            endpoint,
+            &caller_secret,
+            2 << 20,
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+
+        let user_msg = vec![model_connector::InputItem::UserText {
+            text: "hello".to_string(),
+        }];
+        let res_keyed = invoke(
+            &client,
+            "caller-oai",
+            "req-oai-1",
+            "model-oai-keyed",
+            user_msg.clone(),
+        );
+        let res_local = invoke(
+            &client,
+            "caller-oai",
+            "req-oai-local",
+            "model-oai-local",
+            user_msg.clone(),
+        );
+        let res_msg = invoke(
+            &client,
+            "caller-oai",
+            "req-msg-1",
+            "model-msg",
+            user_msg.clone(),
+        );
+
+        for (res, expected_provider, expected_model) in [
+            (&res_keyed, "oai-keyed", "model-oai-keyed"),
+            (&res_local, "oai-local", "model-oai-local"),
+            (&res_msg, "msg-entry", "model-msg"),
+        ] {
+            let model_connector::TransportDisposition::Transported { receipt, .. } =
+                &res.disposition
+            else {
+                panic!("expected transported for {expected_provider}: {res:?}");
+            };
+            assert_eq!(receipt.provider, expected_provider);
+            assert_eq!(receipt.model, expected_model);
+            let dbg = format!("{res:?}");
+            assert!(!dbg.contains(SECRET_OAI));
+            assert!(!dbg.contains(SECRET_MSG));
+        }
+
+        // Replay own OpenAiChat state + tool result back to oai-keyed succeeds.
+        let mut own_replay = user_msg.clone();
+        own_replay.extend(res_keyed.transcript_items());
+        own_replay.push(model_connector::InputItem::ToolResult {
+            call_id: "call_oai_1".to_string(),
+            output: "found".to_string(),
+        });
+        let res_replayed = invoke(
+            &client,
+            "caller-oai",
+            "req-oai-2",
+            "model-oai-keyed",
+            own_replay,
+        );
+        assert!(matches!(
+            res_replayed.disposition,
+            model_connector::TransportDisposition::Transported { .. }
+        ));
+
+        // Foreign ReasoningState between OpenAiChat and AnthropicMessages is refused in-flight.
+        let mut oai_to_msg = user_msg.clone();
+        oai_to_msg.extend(res_keyed.transcript_items());
+        let refused_msg = invoke(
+            &client,
+            "caller-oai",
+            "req-cross-1",
+            "model-msg",
+            oai_to_msg,
+        );
+        assert_eq!(
+            refused_msg.disposition,
+            model_connector::TransportDisposition::Refused(
+                model_connector::Refusal::ForeignReasoningState
+            )
+        );
+
+        let mut msg_to_oai = user_msg;
+        msg_to_oai.extend(res_msg.transcript_items());
+        let refused_oai = invoke(
+            &client,
+            "caller-oai",
+            "req-cross-2",
+            "model-oai-keyed",
+            msg_to_oai,
+        );
+        assert_eq!(
+            refused_oai.disposition,
+            model_connector::TransportDisposition::Refused(
+                model_connector::Refusal::ForeignReasoningState
+            )
+        );
+
+        let sk = seen_keyed.lock().unwrap();
+        assert_eq!(sk.len(), 2);
+        assert_eq!(
+            sk[0].authorization.as_deref(),
+            Some(format!("Bearer {SECRET_OAI}").as_str())
+        );
+        assert_eq!(sk[0].body["model"], "deepseek-chat");
+        assert_eq!(
+            sk[1].body["messages"][2]["reasoning_content"],
+            "oai reasoning"
+        );
+
+        let sl = seen_local.lock().unwrap();
+        assert_eq!(sl.len(), 1);
+        assert_eq!(sl[0].authorization, None);
+        assert_eq!(sl[0].body["model"], "local-model");
+
+        let sm = seen_msg.lock().unwrap();
+        assert_eq!(sm.len(), 1);
+        assert_eq!(sm[0].x_api_key.as_deref(), Some(SECRET_MSG));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

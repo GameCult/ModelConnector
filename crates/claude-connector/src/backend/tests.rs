@@ -443,6 +443,7 @@ fn rig_with_secret(
     ));
     let router = RouterBackend::from_backends(
         [],
+        [],
         Some(backend.clone()),
         vec![default_row(MODEL), default_row(OTHER_MODEL)],
     )
@@ -1225,7 +1226,8 @@ fn token_comes_from_the_credential_file_not_the_environment() {
         canary_secret(),
     ));
     let router =
-        RouterBackend::from_backends([], Some(backend.clone()), vec![default_row(MODEL)]).unwrap();
+        RouterBackend::from_backends([], [], Some(backend.clone()), vec![default_row(MODEL)])
+            .unwrap();
     let mut door = Door::new();
 
     // The variable is set and the file is absent: nothing to give the child.
@@ -1896,7 +1898,8 @@ fn a_port_that_cannot_spawn_is_a_provider_failure() {
         canary_token(),
         canary_secret(),
     ));
-    let router = RouterBackend::from_backends([], Some(backend), vec![default_row(MODEL)]).unwrap();
+    let router =
+        RouterBackend::from_backends([], [], Some(backend), vec![default_row(MODEL)]).unwrap();
     let mut door = Door::new();
     let (claim, _) = door.begin(request(vec![user("hi")]));
     let result = router.execute(claim.call());
@@ -2475,7 +2478,7 @@ mod real {
             canary_secret(),
         ));
         let router =
-            RouterBackend::from_backends([], Some(backend), vec![default_row(MODEL)]).unwrap();
+            RouterBackend::from_backends([], [], Some(backend), vec![default_row(MODEL)]).unwrap();
         Fake {
             _guard: guard,
             dir,

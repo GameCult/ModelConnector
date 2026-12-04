@@ -601,6 +601,7 @@ fn t_c0_oauth_still_cli_a_tools_request_is_refused_and_no_child_starts() {
     );
     let router = RouterBackend::from_backends(
         [],
+        [],
         Some(Arc::new(backend)),
         vec![ModelRow {
             id: MODEL.into(),

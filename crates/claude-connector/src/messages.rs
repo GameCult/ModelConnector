@@ -47,13 +47,14 @@ use model_connector::{
     TransportEvent, TransportEventPayload, TransportOutcome, Usage,
 };
 use serde_json::{Map, Value, json};
+use zeroize::Zeroizing;
 
 use crate::config::{ModelRow, OutputSchemaSupport};
 use crate::credential::{CredentialTokenSource, TokenSource, credential_ready};
+use crate::http::{build_agent, failed, http_failure, read_key, transport_failure, zero_usage};
 
 const API_VERSION: &str = "2026-10-21";
-/// The longest provider message a receipt carries.
-const MESSAGE_BYTES: usize = 2048;
+const BACKEND_LABEL: &str = "anthropic-messages";
 
 /// What the connector's binary hands the backend.
 #[derive(Debug, Clone)]
@@ -91,15 +92,9 @@ impl MessagesBackend {
     }
 
     pub(crate) fn with_parts(config: MessagesConfig, keys: Option<Box<dyn TokenSource>>) -> Self {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(config.deadline))
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .build()
-            .into();
         Self {
             provider_id: config.provider_id,
-            agent,
+            agent: build_agent(config.deadline),
             base_url: config.base_url,
             keys,
             max_response_bytes: config.max_response_bytes as u64,
@@ -122,18 +117,9 @@ impl MessagesBackend {
         request: &ProviderRequest,
         row: &ModelRow,
     ) -> (Vec<TransportEvent>, TransportOutcome) {
-        let key = match &self.keys {
-            Some(source) => match source.read() {
-                Some(key) => Some(key),
-                None => {
-                    return failed(
-                        FailureKind::Authentication,
-                        "anthropic-messages: the connector has no API key".to_string(),
-                        Some(zero_usage()),
-                    );
-                }
-            },
-            None => None,
+        let key = match read_key(self.keys.as_deref(), BACKEND_LABEL) {
+            Ok(key) => key,
+            Err(failure) => return failure,
         };
         let body = match render(request, &self.provider_id, row).and_then(|body| {
             serde_json::to_vec(&body).map_err(|_| "the request could not be encoded".to_string())
@@ -142,7 +128,7 @@ impl MessagesBackend {
             Err(message) => {
                 return failed(
                     FailureKind::InvalidRequest,
-                    format!("anthropic-messages: {message}"),
+                    format!("{BACKEND_LABEL}: {message}"),
                     Some(zero_usage()),
                 );
             }
@@ -158,7 +144,7 @@ impl MessagesBackend {
         let sent = post.send(&body[..]);
         let mut response = match sent {
             Ok(response) => response,
-            Err(error) => return transport_failure(&error),
+            Err(error) => return transport_failure(BACKEND_LABEL, &error),
         };
         let status = response.status().as_u16();
         let text = match response
@@ -168,10 +154,16 @@ impl MessagesBackend {
             .read_to_vec()
         {
             Ok(bytes) => bytes,
-            Err(error) => return transport_failure(&error),
+            Err(error) => return transport_failure(BACKEND_LABEL, &error),
         };
         if !(200..300).contains(&status) {
-            return http_failure(status, &text);
+            return http_failure(
+                BACKEND_LABEL,
+                status,
+                &text,
+                key.as_deref().map(Zeroizing::as_str),
+                spend_exhausted,
+            );
         }
         let required = request.tool_choice == ToolChoice::Required && !request.tools.is_empty();
         match parse(&text, required) {
@@ -205,7 +197,7 @@ impl MessagesBackend {
 fn render(request: &ProviderRequest, provider_id: &str, row: &ModelRow) -> Result<Value, String> {
     let effort = row.resolve_effort(request.reasoning_effort)?;
     if request.tool_choice == ToolChoice::Required
-        && !row.allows_forced_tool_choice(effort.is_some())
+        && !row.allows_forced_tool_choice(ModelRow::thinking_active(effort))
     {
         return Err(format!(
             "model {} does not accept a required tool choice",
@@ -501,25 +493,6 @@ fn usage_of(usage: &Value) -> Option<Usage> {
 
 // ---- failures ----
 
-/// The Persona drain treats `RateLimited`, `Unavailable`, `Timeout` and
-/// `Authentication` as outages and every other kind as a strike against the
-/// line the turn was waking on. A fault of the key's account or of the path to
-/// the API is never the line's.
-///
-/// 402 is a credential-level fault, not a transient one: the key's account
-/// cannot pay and only the operator fixes it, as with 401 and 403, so it is
-/// `Authentication`; `Unavailable` would promise that it heals itself.
-fn kind_of_status(status: u16) -> FailureKind {
-    match status {
-        401..=403 => FailureKind::Authentication,
-        408 | 504 => FailureKind::Timeout,
-        429 => FailureKind::RateLimited,
-        300..=399 | 500..=599 => FailureKind::Unavailable,
-        400 => FailureKind::InvalidRequest,
-        _ => FailureKind::Provider,
-    }
-}
-
 /// The fixed beginnings of the provider's 400 messages for a spent balance
 /// and a reached Console spend limit, lower-cased.
 const SPEND_EXHAUSTED: [&str; 2] = [
@@ -527,8 +500,9 @@ const SPEND_EXHAUSTED: [&str; 2] = [
     "you have reached your specified api usage limits",
 ];
 
-fn spend_exhausted(error: &Value) -> bool {
-    error["type"].as_str() == Some("invalid_request_error")
+fn spend_exhausted(status: u16, error: &Value) -> bool {
+    status == 400
+        && error["type"].as_str() == Some("invalid_request_error")
         && error["message"].as_str().is_some_and(|text| {
             let text = text.trim_start().to_lowercase();
             SPEND_EXHAUSTED
@@ -537,79 +511,12 @@ fn spend_exhausted(error: &Value) -> bool {
         })
 }
 
-/// A failure the provider answered: its own type and message, bounded.
+#[cfg(test)]
+use crate::http::{MESSAGE_BYTES, bounded};
+
+#[cfg(test)]
 fn http_failure(status: u16, body: &[u8]) -> (Vec<TransportEvent>, TransportOutcome) {
-    let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    let error = &parsed["error"];
-    let mut message = format!("anthropic-messages: HTTP {status}");
-    if let Some(kind) = error["type"].as_str() {
-        message.push(' ');
-        message.push_str(kind);
-    }
-    if let Some(text) = error["message"].as_str().filter(|text| !text.is_empty()) {
-        message.push_str(": ");
-        message.push_str(text);
-    }
-    let kind = if status == 400 && spend_exhausted(error) {
-        FailureKind::Authentication
-    } else {
-        kind_of_status(status)
-    };
-    failed(kind, bounded(message), None)
-}
-
-/// A failure before an answer: the deadline, the size cap, the connection.
-fn transport_failure(error: &ureq::Error) -> (Vec<TransportEvent>, TransportOutcome) {
-    let (kind, what) = match error {
-        ureq::Error::Timeout(_) => (
-            FailureKind::Timeout,
-            "the deadline passed before a response",
-        ),
-        ureq::Error::BodyExceedsLimit(_) => {
-            (FailureKind::Provider, "the response passed its size cap")
-        }
-        ureq::Error::BadUri(_) | ureq::Error::Http(_) | ureq::Error::InvalidProxyUrl => {
-            (FailureKind::Provider, "the request could not be built")
-        }
-        _ => (FailureKind::Unavailable, "the API could not be reached"),
-    };
-    failed(kind, format!("anthropic-messages: {what}"), None)
-}
-
-fn bounded(mut message: String) -> String {
-    if message.len() > MESSAGE_BYTES {
-        let mut end = MESSAGE_BYTES;
-        while !message.is_char_boundary(end) {
-            end -= 1;
-        }
-        message.truncate(end);
-    }
-    message
-}
-
-fn zero_usage() -> Usage {
-    Usage {
-        input_tokens: 0,
-        cache_read_tokens: 0,
-        cache_write_tokens: 0,
-        output_tokens: 0,
-        reasoning_tokens: None,
-    }
-}
-
-fn failed(
-    kind: FailureKind,
-    message: String,
-    usage: Option<Usage>,
-) -> (Vec<TransportEvent>, TransportOutcome) {
-    (
-        Vec::new(),
-        TransportOutcome::Failed {
-            kind,
-            message,
-            usage,
-        },
-    )
+    crate::http::http_failure(BACKEND_LABEL, status, body, None, spend_exhausted)
 }
 
 #[cfg(test)]

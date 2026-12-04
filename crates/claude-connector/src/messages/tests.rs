@@ -1187,8 +1187,13 @@ fn a_call_through_the_serve_loop_reaches_the_caller_as_a_valid_result() {
     );
     let (url, _) = mock(vec![(200, reply)]);
     let router = Arc::new(
-        RouterBackend::from_backends([backend(url, Some(KEY))], None, vec![default_row(MODEL)])
-            .unwrap(),
+        RouterBackend::from_backends(
+            [backend(url, Some(KEY))],
+            [],
+            None,
+            vec![default_row(MODEL)],
+        )
+        .unwrap(),
     );
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap();

@@ -77,6 +77,10 @@ impl ModelRow {
         }
     }
 
+    pub(crate) fn thinking_active(effort: Option<&str>) -> bool {
+        effort.is_some_and(|level| level != "none")
+    }
+
     pub(crate) fn allows_forced_tool_choice(&self, thinking_active: bool) -> bool {
         match self.forced_tool_choice {
             ForcedToolChoice::Always => true,
