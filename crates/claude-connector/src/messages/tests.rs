@@ -678,6 +678,7 @@ fn model_row_policies_gate_forced_tool_choice_output_schema_and_efforts() {
 
     // Thinking inactive (unset_effort is None and request effort is None) -> accepted.
     without_thinking.unset_effort = None;
+    asked.parallel_tool_calls = true;
     let body = super::render(&asked, PROVIDER, &without_thinking).unwrap();
     assert_eq!(body["tool_choice"], json!({"type": "any"}));
 
