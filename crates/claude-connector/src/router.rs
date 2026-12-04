@@ -196,7 +196,6 @@ impl ProviderBackend for RouterBackend {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::time::Duration;
 
     use model_connector::{
@@ -670,9 +669,8 @@ mod tests {
         else {
             panic!("expected execute");
         };
-        let sealed1 = service
-            .complete(*claim1, router.execute(claim1.call()), 1 << 20)
-            .unwrap();
+        let res1 = router.execute(claim1.call());
+        let sealed1 = service.complete(*claim1, res1, 1 << 20).unwrap();
         let opened1 = decrypt_result(&sealed1, &key, &inv1).unwrap();
         let TransportDisposition::Transported {
             receipt: ref receipt1,
@@ -698,9 +696,8 @@ mod tests {
         else {
             panic!("expected execute");
         };
-        let sealed2 = service
-            .complete(*claim2, router.execute(claim2.call()), 1 << 20)
-            .unwrap();
+        let res2 = router.execute(claim2.call());
+        let sealed2 = service.complete(*claim2, res2, 1 << 20).unwrap();
         let opened2 = decrypt_result(&sealed2, &key, &inv2).unwrap();
         assert!(matches!(
             opened2.disposition,

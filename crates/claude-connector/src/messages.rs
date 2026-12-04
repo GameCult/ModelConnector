@@ -47,11 +47,10 @@ use model_connector::{
     TransportEvent, TransportEventPayload, TransportOutcome, Usage,
 };
 use serde_json::{Map, Value, json};
-use zeroize::Zeroizing;
 
 use crate::config::{ModelRow, OutputSchemaSupport};
 use crate::credential::{CredentialTokenSource, TokenSource, credential_ready};
-use crate::http::{build_agent, failed, http_failure, read_key, transport_failure, zero_usage};
+use crate::http::{build_agent, failed, read_key, transport_failure, zero_usage};
 
 const API_VERSION: &str = "2026-10-21";
 const BACKEND_LABEL: &str = "anthropic-messages";
@@ -157,11 +156,11 @@ impl MessagesBackend {
             Err(error) => return transport_failure(BACKEND_LABEL, &error),
         };
         if !(200..300).contains(&status) {
-            return http_failure(
+            return crate::http::http_failure(
                 BACKEND_LABEL,
                 status,
                 &text,
-                key.as_deref().map(Zeroizing::as_str),
+                key.as_deref().map(String::as_str),
                 spend_exhausted,
             );
         }

@@ -152,7 +152,7 @@ impl OpenAiChatBackend {
                 BACKEND_LABEL,
                 status,
                 &text,
-                key.as_deref().map(Zeroizing::as_str),
+                key.as_deref().map(String::as_str),
                 spend_exhausted,
             );
         }
