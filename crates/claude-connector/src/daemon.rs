@@ -31,8 +31,7 @@ use crate::router::RouterBackend;
 #[cfg(target_os = "linux")]
 use crate::unit::SystemdUnits;
 use crate::{
-    ClaudeCodeBackend, ClaudeCodeConfig, ClaudeCodeLimits, ModelRow, ProviderEntry, ProviderWire,
-    StderrSink,
+    ClaudeCodeConfig, ClaudeCodeLimits, ModelRow, ProviderEntry, ProviderWire, StderrSink,
 };
 
 const CONFIG_KEY: &str = "runtime";
