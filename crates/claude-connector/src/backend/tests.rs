@@ -660,7 +660,7 @@ fn cli_parameterized_id_efforts_output_schema_and_meter_model() {
     cfg.provider_id = "custom-cli-id".to_string();
     cfg.meter_model = Some("custom-meter-wire".to_string());
 
-    let row = ModelRow {
+    let mut row = ModelRow {
         id: MODEL.to_string(),
         provider: "custom-cli-id".to_string(),
         upstream: "wire-cli-model".to_string(),
@@ -689,6 +689,11 @@ fn cli_parameterized_id_efforts_output_schema_and_meter_model() {
                     Script::lines(vec![
                         init_line("wire-cli-model", FORK),
                         text_line("m2", "hi2"),
+                        result_line("end_turn", USAGE),
+                    ]),
+                    Script::lines(vec![
+                        init_line("wire-cli-model", FORK),
+                        text_line("m2b", "hi2b"),
                         result_line("end_turn", USAGE),
                     ]),
                     Script::lines(vec![
@@ -758,16 +763,39 @@ fn cli_parameterized_id_efforts_output_schema_and_meter_model() {
         Some("unset-wire")
     );
 
-    // 4. read_meter uses config.meter_model.
+    // 4. ForcedToolChoice::Never refuses ToolChoice::Required before spawn; Always allows it.
+    let mut forced_req = request(vec![user("hello")]);
+    forced_req.model = row.upstream.clone();
+    forced_req.tool_choice = model_connector::ToolChoice::Required;
+    let (_, outcome_forced_never) = backend.run_model(&forced_req, CALLER_1, &row);
+    assert!(matches!(
+        outcome_forced_never,
+        TransportOutcome::Failed {
+            kind: FailureKind::InvalidRequest,
+            ref message,
+            ..
+        } if message.contains("required tool choice")
+    ));
+    assert_eq!(spawns.load(Ordering::SeqCst), 2);
+
+    row.forced_tool_choice = ForcedToolChoice::Always;
+    let (_, outcome_forced_always) = backend.run_model(&forced_req, CALLER_1, &row);
+    assert!(matches!(
+        outcome_forced_always,
+        TransportOutcome::Completed { .. }
+    ));
+    assert_eq!(spawns.load(Ordering::SeqCst), 3);
+
+    // 5. read_meter uses config.meter_model.
     let meter_ok = backend.read_meter();
     assert!(meter_ok.is_ok(), "{meter_ok:?}");
     assert_eq!(
         arg_after(&seen.lock().unwrap().argv, "--model"),
         Some("custom-meter-wire")
     );
-    assert_eq!(spawns.load(Ordering::SeqCst), 3);
+    assert_eq!(spawns.load(Ordering::SeqCst), 4);
 
-    // 5. read_meter returns Err("MissingMeterModel") when meter_model is None, without spawning.
+    // 6. read_meter returns Err("MissingMeterModel") when meter_model is None, without spawning.
     cfg.meter_model = None;
     let no_meter = ClaudeCodeBackend::with_ports(
         cfg,
@@ -783,7 +811,7 @@ fn cli_parameterized_id_efforts_output_schema_and_meter_model() {
         Box::new(FixedSecret(Some(SECRET))),
     );
     assert_eq!(no_meter.read_meter().unwrap_err(), "MissingMeterModel");
-    assert_eq!(spawns.load(Ordering::SeqCst), 3);
+    assert_eq!(spawns.load(Ordering::SeqCst), 4);
 }
 
 #[test]
