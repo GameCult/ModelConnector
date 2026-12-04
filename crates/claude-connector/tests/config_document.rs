@@ -1036,6 +1036,7 @@ fn config_add_provider_and_add_model_append_and_validate() {
         }
     );
 
+    std::fs::write(scratch.path("caller.key"), "k".repeat(48)).unwrap();
     let creds = scratch.path("creds");
     std::fs::create_dir_all(&creds).unwrap();
     std::fs::write(creds.join("cred-one"), "k1").unwrap();
