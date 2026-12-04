@@ -721,6 +721,41 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn from_backends_rejects_untrimmed_cli_provider_id() {
+        let cli = ClaudeCodeBackend::new(
+            crate::config::ClaudeCodeConfig {
+                provider_id: " cli-space".to_string(),
+                claude_binary: std::path::PathBuf::from("/usr/bin/false"),
+                claude_binary_sha256: [0xaa; 32],
+                work_dir: std::path::PathBuf::from("/tmp"),
+                config_dir: std::path::PathBuf::from("/tmp"),
+                prompt_dir: std::path::PathBuf::from("/tmp"),
+                token_credential: "tok".to_string(),
+                handle_secret_credential: "sec".to_string(),
+                instance: "inst".to_string(),
+                meter_model: None,
+                limits: crate::config::ClaudeCodeLimits {
+                    deadline: Duration::from_secs(5),
+                    max_line_bytes: 1024,
+                    max_total_bytes: 4096,
+                    stderr_tail_bytes: 256,
+                },
+            },
+            Box::new(NoSink),
+        );
+        assert!(matches!(
+            RouterBackend::from_backends(
+                [],
+                [],
+                Some(Arc::new(cli)),
+                vec![row("m1", "cli-space", "u1")]
+            ),
+            Err(ConfigError::Invalid("providers"))
+        ));
+    }
+
+    #[cfg(unix)]
     struct NoSink;
     #[cfg(unix)]
     impl StderrSink for NoSink {

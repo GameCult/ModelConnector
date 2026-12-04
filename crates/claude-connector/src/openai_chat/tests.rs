@@ -742,19 +742,54 @@ fn every_finish_reason_maps_and_required_without_tool_fails() {
             json!({"prompt_tokens": 3, "completion_tokens": 2}),
         ),
     ));
+    // Auto tool choice with tools present and zero tool calls completes with TextDelta.
+    responses.push((
+        200,
+        chat_ok(
+            "fr-auto-text",
+            json!({"role": "assistant", "content": "plain reply"}),
+            "stop",
+            json!({"prompt_tokens": 3, "completion_tokens": 2}),
+        ),
+    ));
+    // Empty content string emits no TextDelta event.
+    responses.push((
+        200,
+        chat_ok(
+            "fr-empty-text",
+            json!({"role": "assistant", "content": ""}),
+            "stop",
+            json!({"prompt_tokens": 3, "completion_tokens": 2}),
+        ),
+    ));
 
     let (url, _) = mock(responses);
     let client = backend(url, Some(KEY));
     let row = deepseek_row();
 
     for (reason, expected_stop, expected_fail) in cases {
-        let (_, outcome) = client.run_model(&base_request(&row.upstream), &row);
+        let (events, outcome) = client.run_model(&base_request(&row.upstream), &row);
         match (expected_stop, expected_fail) {
-            (Some(stop), None) => assert!(
-                matches!(outcome, TransportOutcome::Completed { stop_reason, .. } if stop_reason == stop),
-                "{reason}: got {outcome:?}"
-            ),
-            (None, Some(kind)) => assert_eq!(failure_of(&outcome).0, kind, "{reason}"),
+            (Some(stop), None) => {
+                assert!(
+                    matches!(outcome, TransportOutcome::Completed { stop_reason, .. } if stop_reason == stop),
+                    "{reason}: got {outcome:?}"
+                );
+                assert!(
+                    events.iter().any(|e| matches!(
+                        &e.payload,
+                        TransportEventPayload::TextDelta { text } if text == "text"
+                    )),
+                    "{reason}: missing TextDelta in {events:?}"
+                );
+            }
+            (None, Some(kind)) => {
+                let (got_kind, msg, _) = failure_of(&outcome);
+                assert_eq!(got_kind, kind, "{reason}");
+                if reason == "aborted" {
+                    assert!(msg.contains("aborted"), "{msg}");
+                }
+            }
             _ => unreachable!(),
         }
     }
@@ -767,6 +802,33 @@ fn every_finish_reason_maps_and_required_without_tool_fails() {
     req_tool.tool_choice = ToolChoice::Required;
     let (_, req_outcome) = client.run_model(&req_tool, &row);
     assert_eq!(failure_of(&req_outcome).0, FailureKind::Provider);
+
+    let mut auto_tool = base_request(&row.upstream);
+    auto_tool.tools = vec![weather_tool()];
+    auto_tool.tool_choice = ToolChoice::Auto;
+    let (auto_events, auto_outcome) = client.run_model(&auto_tool, &row);
+    assert!(matches!(
+        auto_outcome,
+        TransportOutcome::Completed {
+            stop_reason: StopReason::EndTurn,
+            ..
+        }
+    ));
+    assert_eq!(auto_events.len(), 1);
+    assert!(matches!(
+        &auto_events[0].payload,
+        TransportEventPayload::TextDelta { text } if text == "plain reply"
+    ));
+
+    let (empty_events, empty_outcome) = client.run_model(&base_request(&row.upstream), &row);
+    assert!(matches!(
+        empty_outcome,
+        TransportOutcome::Completed {
+            stop_reason: StopReason::EndTurn,
+            ..
+        }
+    ));
+    assert!(empty_events.is_empty(), "empty content must emit no events");
 }
 
 #[test]
@@ -796,7 +858,17 @@ fn transport_auth_redirect_proxy_canary_and_http_errors() {
         ),
         (
             429,
-            json!({"error": {"type": "insufficient_quota", "code": "insufficient_quota", "message": "You exceeded your current quota"}}),
+            json!({"error": {"type": "insufficient_quota", "message": "Quota reached"}}),
+            FailureKind::Authentication,
+        ),
+        (
+            429,
+            json!({"error": {"code": "insufficient_quota", "message": "Quota reached"}}),
+            FailureKind::Authentication,
+        ),
+        (
+            429,
+            json!({"error": {"type": "rate_limit_error", "message": "You exceeded your current quota"}}),
             FailureKind::Authentication,
         ),
         (
