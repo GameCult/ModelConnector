@@ -2593,6 +2593,141 @@ mod tests {
         let _ = claim_for(&mut service, "request-2");
     }
 
+    #[test]
+    fn complete_commits_replay_and_spend_in_one_atomic_batch() {
+        // One write for begin() and one atomic batch write for complete().
+        // Splitting complete() into two sequential put() calls exhausts the
+        // allowance on the first put() and fails the second.
+        let store = FlakyStore::new(2);
+        let reopened_backing = store.clone();
+        let reopened_backing2 = store.clone();
+        let allowance = store.allowance();
+        let mut service =
+            TransportService::with_store(store, routes(), [caller(CALLER, KEY, 1)], 5_000).unwrap();
+
+        let (claim1, inv1) = claim_for(&mut service, "request-1");
+        assert_eq!(allowance.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let result1 = text_result(claim1.call(), "done-1");
+        let response1 = service.complete(*claim1, result1, FRAME).unwrap();
+        assert_eq!(allowance.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(service.spend_rows().len(), 1);
+        assert_eq!(service.spend_rows()[0].calls, 1);
+
+        // A second request whose completion batch write fails must leave
+        // request-1's replay record and spend row intact, and must not advance spend.
+        allowance.store(1, std::sync::atomic::Ordering::SeqCst);
+        let (claim2, inv2) = claim_for(&mut service, "request-2");
+        let result2 = text_result(claim2.call(), "done-2");
+        assert!(matches!(
+            service.complete(*claim2, result2, FRAME),
+            Err(ServiceError::ReplayStore(_))
+        ));
+        assert_eq!(service.spend_rows()[0].calls, 1);
+        assert_eq!(service.spend_snapshot().snapshot()[0].calls, 1);
+
+        let mut reopened = TransportService::with_store(
+            reopened_backing,
+            routes(),
+            [caller(CALLER, KEY, 1)],
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(reopened.spend_rows().len(), 1);
+        assert_eq!(reopened.spend_rows()[0].calls, 1);
+        let TransportAdmission::Reply(replay1) = reopened
+            .begin_unplanned(&raw_envelope(&inv1), 1_000, FRAME)
+            .unwrap()
+        else {
+            panic!("request-1 must replay after reopen");
+        };
+        assert_eq!(replay1, response1);
+        let retry2 = reopened
+            .begin_unplanned(&raw_envelope(&inv2), 1_000, FRAME)
+            .unwrap();
+        assert_eq!(refusal_of(retry2, &inv2), Refusal::Indeterminate);
+
+        // A later completion batch must upsert into FlakyStore rather than
+        // wiping request-1's persisted ReplayRecord.
+        allowance.store(2, std::sync::atomic::Ordering::SeqCst);
+        let (claim3, inv3) = claim_for(&mut reopened, "request-3");
+        let result3 = text_result(claim3.call(), "done-3");
+        let response3 = reopened.complete(*claim3, result3, FRAME).unwrap();
+
+        let mut reopened_again = TransportService::with_store(
+            reopened_backing2,
+            routes(),
+            [caller(CALLER, KEY, 1)],
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(reopened_again.spend_rows().len(), 1);
+        assert_eq!(reopened_again.spend_rows()[0].calls, 2);
+        let TransportAdmission::Reply(replay1_again) = reopened_again
+            .begin_unplanned(&raw_envelope(&inv1), 1_000, FRAME)
+            .unwrap()
+        else {
+            panic!("request-1 must still replay after request-3 batch commit");
+        };
+        assert_eq!(replay1_again, response1);
+        let TransportAdmission::Reply(replay3) = reopened_again
+            .begin_unplanned(&raw_envelope(&inv3), 1_000, FRAME)
+            .unwrap()
+        else {
+            panic!("request-3 must replay after reopen");
+        };
+        assert_eq!(replay3, response3);
+    }
+
+    #[test]
+    fn monthly_spend_record_identity_length_bounds() {
+        let max_caller = "c".repeat(MAX_IDENTITY_BYTES);
+        let over_caller = "c".repeat(MAX_IDENTITY_BYTES + 1);
+        let max_model = "m".repeat(MAX_IDENTITY_BYTES);
+        let over_model = "m".repeat(MAX_IDENTITY_BYTES + 1);
+
+        for (caller_id, model, accepted) in [
+            (max_caller.as_str(), "priced", true),
+            (CALLER, max_model.as_str(), true),
+            (over_caller.as_str(), "priced", false),
+            (CALLER, over_model.as_str(), false),
+        ] {
+            let backing = FlakyStore::new(1);
+            let mut cache = CultCache::new();
+            cache.register_entry_type::<ReplayRecord>().unwrap();
+            cache.register_entry_type::<MonthlySpendRecord>().unwrap();
+            cache.add_generic_backing_store(backing.clone()).unwrap();
+            cache.pull_all_backing_stores().unwrap();
+            cache
+                .put(
+                    spend_key(caller_id, model, "2026-12"),
+                    &MonthlySpendRecord {
+                        caller_runtime_id: caller_id.to_string(),
+                        model: model.to_string(),
+                        month: "2026-12".to_string(),
+                        calls: 1,
+                        cost_micro_usd: 0,
+                        calls_without_price: 0,
+                    },
+                )
+                .unwrap();
+
+            let opened = TransportService::with_store(
+                backing,
+                crate::fixtures::routes(),
+                [caller(CALLER, KEY, 1)],
+                5_000,
+            );
+            if accepted {
+                let service = opened.unwrap();
+                assert_eq!(service.spend_rows().len(), 1);
+                assert_eq!(service.spend_rows()[0].caller_runtime_id, caller_id);
+                assert_eq!(service.spend_rows()[0].model, model);
+            } else {
+                assert!(matches!(opened, Err(ServiceError::InvalidReplayRecord)));
+            }
+        }
+    }
+
     fn two_route_service(store: &TestStore, max_concurrent_requests: usize) -> TransportService {
         let routes = ProviderRoutes::new([
             ("model-a".to_string(), "p".to_string()),

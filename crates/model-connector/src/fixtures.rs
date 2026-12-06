@@ -115,10 +115,10 @@ impl CacheBackingStore for FlakyStore {
         {
             return Err(anyhow::anyhow!("ledger write refused"));
         }
-        *self.held.lock().unwrap() = entries
-            .iter()
-            .map(|entry| ((entry.r#type.clone(), entry.key.clone()), entry.clone()))
-            .collect();
+        let mut held = self.held.lock().unwrap();
+        for entry in entries {
+            held.insert((entry.r#type.clone(), entry.key.clone()), entry.clone());
+        }
         Ok(())
     }
 }
