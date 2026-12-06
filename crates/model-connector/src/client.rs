@@ -62,8 +62,10 @@ impl ConnectorClient {
         decrypt_result(&envelope, &self.security, invocation).map_err(Into::into)
     }
 
-    /// Reads the plan's usage windows as `caller_runtime_id`,
-    /// which must be a caller whose connection key this client holds.
+    /// Reads the connector's usage readout (`UsageReadout` v2: monthly
+    /// caller/model spend rows and the subscription plan's usage windows) as
+    /// `caller_runtime_id`, which must be a caller whose connection key this
+    /// client holds.
     pub fn usage_readout(
         &self,
         caller_runtime_id: &str,
@@ -279,7 +281,7 @@ mod fixture_tests {
                     panic!("the client sent something other than a readout request");
                 };
                 let request_id = answer_request.unwrap_or(&asked.request_id);
-                let readout = UsageReadout::new(1, PlanQuotaSnapshot::default());
+                let readout = UsageReadout::new(1, Vec::new(), PlanQuotaSnapshot::default());
                 let sealed =
                     encrypt_usage_readout(answer_caller, request_id, &readout, &key).unwrap();
                 write_transport_frame(

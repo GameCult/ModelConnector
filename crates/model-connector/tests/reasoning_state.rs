@@ -307,10 +307,11 @@ impl ProviderBackend for TamperingBackend {
 
 #[test]
 fn a_refused_completion_reaches_the_caller_as_a_typed_failure_and_frees_the_slot() {
-    let edits: [fn(&mut TransportReceipt); 3] = [
+    let edits: [fn(&mut TransportReceipt); 4] = [
         |receipt| receipt.provider = "another-provider".to_string(),
         |receipt| receipt.foreign_reasoning_dropped += 1,
         |receipt| receipt.request_id = "another-request".to_string(),
+        |receipt| receipt.cost_micro_usd = Some(999),
     ];
     for edit in edits {
         // One concurrent request: a wedged slot would refuse the next id.

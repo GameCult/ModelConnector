@@ -1,6 +1,7 @@
 mod client;
 mod contract;
 mod envelope;
+mod price;
 mod readout;
 
 #[cfg(test)]
@@ -14,6 +15,7 @@ mod service;
 pub use client::*;
 pub use contract::*;
 pub use envelope::*;
+pub use price::*;
 pub use readout::*;
 
 #[cfg(feature = "daemon")]

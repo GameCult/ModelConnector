@@ -48,8 +48,9 @@ impl Drop for TestStore {
 /// every one, so a test can make the replay store fail where it chooses. A
 /// store reopened from it sees what was written, like a restart.
 #[cfg(feature = "daemon")]
+#[derive(Clone)]
 pub(crate) struct FlakyStore {
-    held: Arc<Mutex<BTreeMap<String, CultCacheEnvelope>>>,
+    held: Arc<Mutex<BTreeMap<(String, String), CultCacheEnvelope>>>,
     pushes_allowed: Arc<AtomicUsize>,
 }
 
@@ -76,20 +77,27 @@ impl CacheBackingStore for FlakyStore {
     }
 
     fn push(&mut self, entry: &CultCacheEnvelope) -> anyhow::Result<()> {
-        let allowed = self.pushes_allowed.load(Ordering::SeqCst);
-        if allowed == 0 {
+        if self
+            .pushes_allowed
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |allowed| {
+                allowed.checked_sub(1)
+            })
+            .is_err()
+        {
             return Err(anyhow::anyhow!("ledger write refused"));
         }
-        self.pushes_allowed.store(allowed - 1, Ordering::SeqCst);
         self.held
             .lock()
             .unwrap()
-            .insert(entry.key.clone(), entry.clone());
+            .insert((entry.r#type.clone(), entry.key.clone()), entry.clone());
         Ok(())
     }
 
     fn delete(&mut self, entry: &CultCacheEnvelope) -> anyhow::Result<()> {
-        self.held.lock().unwrap().remove(&entry.key);
+        self.held
+            .lock()
+            .unwrap()
+            .remove(&(entry.r#type.clone(), entry.key.clone()));
         Ok(())
     }
 
@@ -98,9 +106,18 @@ impl CacheBackingStore for FlakyStore {
         entries: &[CultCacheEnvelope],
         _options: PushAllOptions,
     ) -> anyhow::Result<()> {
+        if self
+            .pushes_allowed
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |allowed| {
+                allowed.checked_sub(1)
+            })
+            .is_err()
+        {
+            return Err(anyhow::anyhow!("ledger write refused"));
+        }
         *self.held.lock().unwrap() = entries
             .iter()
-            .map(|entry| (entry.key.clone(), entry.clone()))
+            .map(|entry| ((entry.r#type.clone(), entry.key.clone()), entry.clone()))
             .collect();
         Ok(())
     }
@@ -139,6 +156,7 @@ pub(crate) fn receipt(invocation: &TransportInvocation) -> TransportReceipt {
         model: invocation.request.model.clone(),
         provider: "fixture-sse".to_string(),
         foreign_reasoning_dropped: 0,
+        cost_micro_usd: None,
         outcome: TransportOutcome::Completed {
             provider_response_id: Some("response-1".to_string()),
             stop_reason: StopReason::EndTurn,

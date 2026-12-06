@@ -11,7 +11,7 @@ use claude_connector::{
     LeaseGranted, LeaseMessage, LeaseRefusalKind, LeaseRefused, LeaseRequest,
     LeaseUsageReadoutRequest, decode_frame, encode_frame,
 };
-use model_connector::{PlanQuota, PlanQuotaSnapshot, UsageReadout};
+use model_connector::{CallerModelSpend, PlanQuota, PlanQuotaSnapshot, UsageReadout};
 
 const REGENERATE: &str = "LEASE_V2_REGENERATE";
 
@@ -110,6 +110,14 @@ fn the_usage_readout_frames_are_pinned() {
     let request = LeaseMessage::ClaudeUsageReadoutRequest(LeaseUsageReadoutRequest {});
     let answer = LeaseMessage::ClaudeUsageReadout(UsageReadout::new(
         1_793_300_100_000,
+        vec![CallerModelSpend {
+            caller: "mind-self".to_string(),
+            model: "deepseek/deepseek-flash".to_string(),
+            month: "2026-12".to_string(),
+            calls: 42,
+            cost_micro_usd: 12_345,
+            calls_without_price: 0,
+        }],
         PlanQuotaSnapshot {
             windows: vec![
                 window("five_hour", 420, "allowed", 1_793_307_000_000),

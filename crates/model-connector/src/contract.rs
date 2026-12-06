@@ -9,11 +9,11 @@ use zeroize::Zeroize;
 
 use crate::envelope::{ServiceError, binary_schema};
 
-pub const PROVIDER_REQUEST_SCHEMA_ID: &str = "gamecult.model.provider_request.v4";
-pub const INVOCATION_SCHEMA_ID: &str = "gamecult.model.transport_invocation.v4";
-pub const RESULT_SCHEMA_ID: &str = "gamecult.model.transport_result.v4";
-pub const RECEIPT_SCHEMA_ID: &str = "gamecult.model.transport_receipt.v4";
-pub const ENVELOPE_SCHEMA_ID: &str = "gamecult.model.transport_envelope.v4";
+pub const PROVIDER_REQUEST_SCHEMA_ID: &str = "gamecult.model.provider_request.v5";
+pub const INVOCATION_SCHEMA_ID: &str = "gamecult.model.transport_invocation.v5";
+pub const RESULT_SCHEMA_ID: &str = "gamecult.model.transport_result.v5";
+pub const RECEIPT_SCHEMA_ID: &str = "gamecult.model.transport_receipt.v5";
+pub const ENVELOPE_SCHEMA_ID: &str = "gamecult.model.transport_envelope.v5";
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct TransportKey(pub(crate) [u8; 32]);
@@ -476,6 +476,7 @@ pub struct TransportReceipt {
     /// How many foreign `ReasoningState` items the service removed from the
     /// request before the backend saw it.
     pub foreign_reasoning_dropped: u32,
+    pub cost_micro_usd: Option<u64>,
     pub outcome: TransportOutcome,
 }
 
@@ -497,6 +498,9 @@ impl TransportReceipt {
             return Err(ContractError::NativeDigest);
         }
         require_id(&self.provider, "receipt.provider")?;
+        if self.outcome.usage().is_none() && self.cost_micro_usd.is_some() {
+            return Err(ContractError::Invalid("receipt.cost_micro_usd"));
+        }
         match &self.outcome {
             TransportOutcome::Completed {
                 provider_response_id: Some(value),
@@ -532,6 +536,15 @@ pub enum TransportOutcome {
     },
 }
 
+impl TransportOutcome {
+    pub(crate) fn usage(&self) -> Option<&Usage> {
+        match self {
+            TransportOutcome::Completed { usage, .. } => Some(usage),
+            TransportOutcome::Failed { usage, .. } => usage.as_ref(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum Refusal {
     Expired,
@@ -554,7 +567,7 @@ pub enum Refusal {
     ProviderRejected,
 }
 
-/// The one wire codec of every v4 document: named MessagePack (struct fields
+/// The one wire codec of every v5 document: named MessagePack (struct fields
 /// are keyed by name), with unknown fields refused by the types themselves.
 pub(crate) fn wire_encode<T: Serialize + ?Sized>(document: &T) -> Result<Vec<u8>, ContractError> {
     rmp_serde::to_vec_named(document).map_err(|_| ContractError::Encoding)
@@ -837,7 +850,7 @@ mod tests {
     }
 
     #[test]
-    fn v4_documents_carry_their_v4_ids() {
+    fn v5_documents_carry_their_v5_ids() {
         assert_eq!(
             [
                 PROVIDER_REQUEST_SCHEMA_ID,
@@ -847,11 +860,11 @@ mod tests {
                 ENVELOPE_SCHEMA_ID
             ],
             [
-                "gamecult.model.provider_request.v4",
-                "gamecult.model.transport_invocation.v4",
-                "gamecult.model.transport_result.v4",
-                "gamecult.model.transport_receipt.v4",
-                "gamecult.model.transport_envelope.v4"
+                "gamecult.model.provider_request.v5",
+                "gamecult.model.transport_invocation.v5",
+                "gamecult.model.transport_result.v5",
+                "gamecult.model.transport_receipt.v5",
+                "gamecult.model.transport_envelope.v5"
             ]
         );
         let invocation = invocation();
@@ -865,24 +878,27 @@ mod tests {
         assert_eq!(sent.schema_id, RECEIPT_SCHEMA_ID);
 
         let v2 = |name: &str| format!("{}{name}.v2", concat!("gamecult.", "codex."));
-        let mut request = invocation.request.clone();
-        request.schema_id = v2("provider_request");
-        assert_eq!(request.validate(), Err(ContractError::Schema));
-        let mut stale = invocation.clone();
-        stale.schema_id = v2("transport_invocation");
-        assert_eq!(stale.validate(1_000, 2_000), Err(ContractError::Schema));
-        let mut stale = result.clone();
-        stale.schema_id = v2("transport_result");
-        assert_eq!(
-            stale.validate_against(&invocation),
-            Err(ContractError::Schema)
-        );
-        let mut stale = (**sent).clone();
-        stale.schema_id = v2("transport_receipt");
-        assert_eq!(
-            stale.validate_against(&invocation),
-            Err(ContractError::Schema)
-        );
+        let v4 = |name: &str| format!("gamecult.model.{name}.v4");
+        for old_id in [v2, v4] {
+            let mut request = invocation.request.clone();
+            request.schema_id = old_id("provider_request");
+            assert_eq!(request.validate(), Err(ContractError::Schema));
+            let mut stale = invocation.clone();
+            stale.schema_id = old_id("transport_invocation");
+            assert_eq!(stale.validate(1_000, 2_000), Err(ContractError::Schema));
+            let mut stale = result.clone();
+            stale.schema_id = old_id("transport_result");
+            assert_eq!(
+                stale.validate_against(&invocation),
+                Err(ContractError::Schema)
+            );
+            let mut stale = (**sent).clone();
+            stale.schema_id = old_id("transport_receipt");
+            assert_eq!(
+                stale.validate_against(&invocation),
+                Err(ContractError::Schema)
+            );
+        }
     }
 
     /// `document` re-encoded as a named map with one more key at its top level.
@@ -890,7 +906,7 @@ mod tests {
         let bytes = wire_encode(document).unwrap();
         let mut value = rmpv::decode::read_value(&mut bytes.as_slice()).unwrap();
         let rmpv::Value::Map(entries) = &mut value else {
-            panic!("a v4 document is a named map");
+            panic!("a v5 document is a named map");
         };
         entries.push((rmpv::Value::from("unexpected_field"), rmpv::Value::from(1)));
         let mut out = Vec::new();
@@ -1069,6 +1085,32 @@ mod tests {
             blank_response.validate_against(&invocation),
             Err(ContractError::Invalid("receipt.provider_response_id"))
         );
+        let mut cost_without_usage = good.clone();
+        cost_without_usage.outcome = TransportOutcome::Failed {
+            kind: FailureKind::Provider,
+            message: "failed".to_string(),
+            usage: None,
+        };
+        cost_without_usage.cost_micro_usd = Some(0);
+        assert_eq!(
+            cost_without_usage.validate_against(&invocation),
+            Err(ContractError::Invalid("receipt.cost_micro_usd"))
+        );
+        cost_without_usage.cost_micro_usd = None;
+        assert_eq!(cost_without_usage.validate_against(&invocation), Ok(()));
+        cost_without_usage.outcome = TransportOutcome::Failed {
+            kind: FailureKind::RateLimited,
+            message: "limited".to_string(),
+            usage: Some(Usage {
+                input_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: None,
+            }),
+        };
+        cost_without_usage.cost_micro_usd = Some(0);
+        assert_eq!(cost_without_usage.validate_against(&invocation), Ok(()));
     }
 
     fn reasoning(state: &[u8]) -> TransportEventPayload {

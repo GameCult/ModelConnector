@@ -1,4 +1,4 @@
-//! `schemas/` at the repository root publishes one JSON Schema per v4 document,
+//! `schemas/` at the repository root publishes one JSON Schema per v5 document,
 //! generated from the types. This test regenerates them and fails on any
 //! difference; run it with `MODEL_CONNECTOR_REGENERATE_SCHEMAS=1` to rewrite the
 //! files from the types.
@@ -64,6 +64,17 @@ fn a_published_schema_refuses_an_unknown_field() {
     assert_eq!(schema["additionalProperties"], serde_json::json!(false));
     let required = schema["required"].as_array().unwrap();
     assert!(required.contains(&serde_json::json!("max_output_tokens")));
+
+    let receipt: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(schemas_dir().join("transport_receipt.json")).unwrap())
+            .unwrap();
+    assert!(receipt["properties"].get("cost_micro_usd").is_some());
+
+    let readout: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(schemas_dir().join("usage_readout.json")).unwrap())
+            .unwrap();
+    assert!(readout["properties"].get("spend").is_some());
+    assert!(readout["$defs"].get("CallerModelSpend").is_some());
 }
 
 /// The schema and the wire agree on the ciphertext: the schema says binary, not
@@ -80,7 +91,7 @@ fn the_published_ciphertext_is_what_the_wire_sends() {
     assert_eq!(&published["properties"]["ciphertext"], ciphertext);
 
     let envelope = TransportEnvelope {
-        schema_id: "gamecult.model.transport_envelope.v4".to_string(),
+        schema_id: "gamecult.model.transport_envelope.v5".to_string(),
         caller_runtime_id: "caller".to_string(),
         request_id: "request".to_string(),
         message_kind: EnvelopeKind::Invocation,

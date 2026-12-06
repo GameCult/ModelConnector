@@ -649,7 +649,7 @@ impl Lender {
 /// The plan's windows as the cell holds them at `now_ms`. It takes the cell by
 /// reference so it cannot note a request, and never waits for a first read.
 fn readout(quota: &QuotaCell, now_ms: u64) -> LeaseMessage {
-    LeaseMessage::ClaudeUsageReadout(UsageReadout::new(now_ms, quota.snapshot()))
+    LeaseMessage::ClaudeUsageReadout(UsageReadout::new(now_ms, Vec::new(), quota.snapshot()))
 }
 
 /// The longest a lease waits for the meter's first read of the week. A call

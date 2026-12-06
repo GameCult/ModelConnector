@@ -588,6 +588,104 @@ mod tests {
         let (client, _) = start(CountingBackend::new(true), &store);
         let readout = client.usage_readout(CALLER).unwrap();
         assert!(readout.plan_quota.is_empty());
+        assert!(readout.spend.is_empty());
+    }
+
+    #[test]
+    fn serve_usage_readout_includes_monthly_spend_communally() {
+        use crate::price::{PriceRow, TokenRates, utc_month_string};
+        use crate::readout::CallerModelSpend;
+
+        let store = TestStore::new();
+        let now = now_ms();
+        let month = utc_month_string(now);
+        let priced_routes = ProviderRoutes::with_prices([(
+            "gpt-5.4".to_string(),
+            "fixture-sse".to_string(),
+            Some(PriceRow {
+                base: TokenRates {
+                    input: 1_000_000,
+                    cache_read: 0,
+                    cache_write: 0,
+                    output: 1_000_000,
+                },
+                bands: Vec::new(),
+            }),
+        )])
+        .unwrap();
+        let backend = CountingBackend::new(true);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let path = store.path.clone();
+        let backend_handle = backend.clone();
+        thread::spawn(move || {
+            serve(
+                listener,
+                limits(),
+                vec![
+                    caller(CALLER, KEY, 4),
+                    caller("ghostlight-yggdrasil", "ghostlight-distinct-test-key", 4),
+                ],
+                &path,
+                priced_routes,
+                backend_handle,
+            )
+        });
+
+        let client_a =
+            ConnectorClient::new(endpoint, KEY, FRAME, Some(Duration::from_secs(5))).unwrap();
+        let client_b = ConnectorClient::new(
+            endpoint,
+            "ghostlight-distinct-test-key",
+            FRAME,
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+
+        let inv_a = fresh("spend-a-1");
+        let res_a = client_a.execute(&inv_a).unwrap();
+        let TransportDisposition::Transported { receipt: rc_a, .. } = &res_a.disposition else {
+            panic!("expected transported result");
+        };
+        assert_eq!(rc_a.cost_micro_usd, Some(13));
+        // Replay must not double-count.
+        assert_eq!(client_a.execute(&inv_a).unwrap(), res_a);
+        assert_eq!(backend.executions.load(Ordering::SeqCst), 1);
+
+        let mut inv_b = invocation_for("ghostlight-yggdrasil", "spend-b-1");
+        inv_b.expires_at_unix_ms = now_ms() + 60_000;
+        let res_b = client_b.execute(&inv_b).unwrap();
+        let TransportDisposition::Transported { receipt: rc_b, .. } = &res_b.disposition else {
+            panic!("expected transported result");
+        };
+        assert_eq!(rc_b.cost_micro_usd, Some(13));
+
+        let expected = vec![
+            CallerModelSpend {
+                caller: CALLER.to_string(),
+                model: "gpt-5.4".to_string(),
+                month: month.clone(),
+                calls: 1,
+                cost_micro_usd: 13,
+                calls_without_price: 0,
+            },
+            CallerModelSpend {
+                caller: "ghostlight-yggdrasil".to_string(),
+                model: "gpt-5.4".to_string(),
+                month,
+                calls: 1,
+                cost_micro_usd: 13,
+                calls_without_price: 0,
+            },
+        ];
+        assert_eq!(client_a.usage_readout(CALLER).unwrap().spend, expected);
+        assert_eq!(
+            client_b
+                .usage_readout("ghostlight-yggdrasil")
+                .unwrap()
+                .spend,
+            expected
+        );
     }
 
     fn window_plan(permille: u32, status: &str, resets_at_unix_ms: u64) -> PlanQuotaSnapshot {
@@ -1398,8 +1496,51 @@ mod tests {
             Err(TransportFrameError::Connection(_))
         ));
         assert_eq!(backend.executions.load(Ordering::SeqCst), 0);
-        // The loop survives the v2 peer and serves a v3 one.
+        // The loop survives the v2 peer and serves a v5 one.
         client.execute(&fresh("request-after-v2")).unwrap();
+        assert_eq!(backend.executions.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_v4_frame_gets_no_answer() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+        use cultnet_rs::{CultNetMessage, CultNetWireContract, encode_cultnet_message_to_vec};
+
+        let store = TestStore::new();
+        let backend = CountingBackend::new(true);
+        let (client, endpoint) = start(backend.clone(), &store);
+        let v4_envelope = crate::envelope::TransportEnvelope {
+            schema_id: format!("{}{}", "gamecult.model.transport_envelope.", "v4"),
+            caller_runtime_id: CALLER.to_string(),
+            request_id: "request-v4".to_string(),
+            message_kind: crate::envelope::EnvelopeKind::Invocation,
+            nonce: [0_u8; 12],
+            ciphertext: vec![1_u8; 40],
+        };
+        let v4_frame = encode_cultnet_message_to_vec(
+            &CultNetMessage::OperationRequest {
+                message_id: "request-v4".to_string(),
+                service_id: crate::envelope::CONNECTOR_SERVICE_ID.to_string(),
+                operation: crate::envelope::INVOKE_OPERATION.to_string(),
+                payload_schema: v4_envelope.schema_id.clone(),
+                payload_encoding: "messagepack-base64".to_string(),
+                payload: STANDARD.encode(crate::contract::wire_encode(&v4_envelope).unwrap()),
+                source_runtime_id: None,
+                target_runtime_id: None,
+            },
+            CultNetWireContract::CultNetSchemaV0,
+        )
+        .unwrap();
+        let mut stream = TcpStream::connect(endpoint).unwrap();
+        write_transport_frame(&mut stream, &v4_frame, FRAME).unwrap();
+        assert!(matches!(
+            read_transport_frame(&mut stream, FRAME),
+            Err(TransportFrameError::Connection(_))
+        ));
+        assert_eq!(backend.executions.load(Ordering::SeqCst), 0);
+        // The loop survives the v4 peer and serves a v5 one.
+        client.execute(&fresh("request-after-v4")).unwrap();
         assert_eq!(backend.executions.load(Ordering::SeqCst), 1);
     }
 

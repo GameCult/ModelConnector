@@ -1070,7 +1070,7 @@ mod tests {
     fn golden_frame() -> Vec<u8> {
         std::fs::read(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/wire_v4/carriage_invocation.frame"),
+                .join("tests/fixtures/wire_v5/carriage_invocation.frame"),
         )
         .expect("carriage_invocation.frame is committed")
     }
@@ -1107,7 +1107,7 @@ mod tests {
         assert_eq!(text(&request, "operation"), "invoke");
         assert_eq!(
             text(&request, "payloadSchema"),
-            "gamecult.model.transport_envelope.v4"
+            "gamecult.model.transport_envelope.v5"
         );
         assert_eq!(text(&request, "payloadEncoding"), "messagepack-base64");
         assert_eq!(text(&request, "messageId"), envelope.request_id);
@@ -1121,7 +1121,7 @@ mod tests {
         assert_eq!(text(&response, "status"), "ok");
         assert_eq!(
             text(&response, "payloadSchema"),
-            "gamecult.model.transport_envelope.v4"
+            "gamecult.model.transport_envelope.v5"
         );
         assert_eq!(text(&response, "payloadEncoding"), "messagepack-base64");
         assert_eq!(text(&response, "messageId"), envelope.request_id);
@@ -1309,9 +1309,20 @@ mod tests {
     #[cfg(feature = "daemon")]
     #[test]
     fn a_response_is_read_as_its_own_operation_only() {
-        use crate::readout::PlanQuotaSnapshot;
+        use crate::readout::{CallerModelSpend, PlanQuotaSnapshot};
         let key = TransportKey::from_connection_secret("readout-test-key").unwrap();
-        let readout = UsageReadout::new(1, PlanQuotaSnapshot::default());
+        let readout = UsageReadout::new(
+            1,
+            vec![CallerModelSpend {
+                caller: "caller-1".into(),
+                model: "gpt-5.4".into(),
+                month: "2026-12".into(),
+                calls: 2,
+                cost_micro_usd: 150,
+                calls_without_price: 0,
+            }],
+            PlanQuotaSnapshot::default(),
+        );
         let sealed = encrypt_usage_readout("caller-1", "readout-1", &readout, &key).unwrap();
         let readout_frame = encode_usage_readout_response_frame(&sealed).unwrap();
         let invoke_frame = encode_result_frame(&sealed).unwrap();

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 
 use cultcache_rs::{CacheBackingStore, CultCache, DatabaseEntry, OwnedRedbMessagePackBackingStore};
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,8 @@ use crate::envelope::{
     decrypt_result, decrypt_usage_readout_request, encode_result_frame,
     encode_usage_readout_response_frame, encrypt_result, encrypt_usage_readout, validate_envelope,
 };
-use crate::readout::{PlanQuotaSnapshot, UsageReadout};
+use crate::price::{PriceRow, utc_month_string};
+use crate::readout::{CallerModelSpend, PlanQuotaSnapshot, UsageReadout};
 
 /// The rule that admitted callers are distinct: no two share a connection key
 /// (a key names its caller), and no two share a caller id. `TransportService`
@@ -145,7 +147,7 @@ enum ReplayState {
 /// Idempotency only: what was asked and what was answered. Nothing here is a
 /// charge.
 #[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
-#[cultcache(type = "gamecult.model.replay_record.v3")]
+#[cultcache(type = "gamecult.model.replay_record.v4")]
 struct ReplayRecord {
     #[cultcache(key = 0)]
     caller_runtime_id: String,
@@ -161,6 +163,56 @@ struct ReplayRecord {
     state: ReplayState,
 }
 
+/// Committed monthly usage totals per `(caller_runtime_id, model, month)`.
+/// Persisted atomically with [`ReplayRecord`] completion so replays never
+/// double-count; visibility only, never a governor.
+#[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
+#[cultcache(type = "gamecult.model.monthly_spend.v1")]
+struct MonthlySpendRecord {
+    #[cultcache(key = 0)]
+    caller_runtime_id: String,
+    #[cultcache(key = 1)]
+    model: String,
+    #[cultcache(key = 2)]
+    month: String,
+    #[cultcache(key = 3)]
+    calls: u64,
+    #[cultcache(key = 4)]
+    cost_micro_usd: u64,
+    #[cultcache(key = 5)]
+    calls_without_price: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SpendTotals {
+    calls: u64,
+    cost_micro_usd: u64,
+    calls_without_price: u64,
+}
+
+/// Separate-lock projection of committed monthly spend totals, readable
+/// alongside the plan quota without taking the `TransportService` mutex.
+#[derive(Clone, Debug, Default)]
+pub struct SpendSnapshot {
+    rows: Arc<RwLock<Vec<CallerModelSpend>>>,
+}
+
+impl SpendSnapshot {
+    pub fn snapshot(&self) -> Vec<CallerModelSpend> {
+        self.rows
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn replace(&self, next: Vec<CallerModelSpend>) {
+        *self
+            .rows
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+    }
+}
+
 /// What a backend is handed: the request with every foreign reasoning item
 /// already removed, and the means to answer it. The caller's own invocation is
 /// not held here at all, so no path from a call (Debug included) reaches
@@ -170,6 +222,8 @@ struct ReplayRecord {
 pub struct ProviderCall {
     request: ProviderRequest,
     receipt: TransportReceipt,
+    started_at_unix_ms: u64,
+    price: Option<PriceRow>,
 }
 
 impl ProviderCall {
@@ -191,16 +245,18 @@ impl ProviderCall {
     }
 
     /// The result of this call. The whole receipt (schema, ids, both digests,
-    /// model, provider tag and drop count) is derived here, so a backend
-    /// writes only the events and the outcome.
+    /// model, provider tag, drop count, and derived cost) is built here, so a
+    /// backend writes only the events and the outcome.
     pub fn transported(
         &self,
         events: Vec<TransportEvent>,
         outcome: TransportOutcome,
     ) -> TransportResult {
+        let cost_micro_usd = expected_cost(&outcome, self.price.as_ref(), self.started_at_unix_ms);
         TransportResult::transported(
             events,
             TransportReceipt {
+                cost_micro_usd,
                 outcome,
                 ..self.receipt.clone()
             },
@@ -213,6 +269,8 @@ pub struct ExecutionClaim {
     call: ProviderCall,
     invocation: TransportInvocation,
     invocation_sha256: [u8; 32],
+    started_at_unix_ms: u64,
+    price: Option<PriceRow>,
 }
 
 impl ExecutionClaim {
@@ -227,16 +285,33 @@ pub enum TransportAdmission {
     Reply(TransportEnvelope),
 }
 
-/// Validated model-id to provider-tag table for [`TransportService`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModelRoute {
+    provider: String,
+    price: Option<PriceRow>,
+}
+
+/// Validated model-id to provider-tag (and optional price) table for
+/// [`TransportService`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderRoutes {
-    routes: BTreeMap<String, String>,
+    routes: BTreeMap<String, ModelRoute>,
 }
 
 impl ProviderRoutes {
     pub fn new(routes: impl IntoIterator<Item = (String, String)>) -> Result<Self, ServiceError> {
-        let mut validated = BTreeMap::new();
-        for (model, provider) in routes {
+        Self::with_prices(
+            routes
+                .into_iter()
+                .map(|(model, provider)| (model, provider, None)),
+        )
+    }
+
+    pub fn with_prices(
+        routes: impl IntoIterator<Item = (String, String, Option<PriceRow>)>,
+    ) -> Result<Self, ServiceError> {
+        let mut validated: BTreeMap<String, ModelRoute> = BTreeMap::new();
+        for (model, provider, price) in routes {
             if require_id(&model, "model").is_err()
                 || model.len() > MAX_IDENTITY_BYTES
                 || require_id(&provider, "provider").is_err()
@@ -245,13 +320,19 @@ impl ProviderRoutes {
             {
                 return Err(ServiceError::InvalidAdmission);
             }
+            if let Some(row) = &price
+                && row.validate().is_err()
+            {
+                return Err(ServiceError::InvalidAdmission);
+            }
+            let route = ModelRoute { provider, price };
             match validated.get(&model) {
-                Some(existing) if existing != &provider => {
+                Some(existing) if existing != &route => {
                     return Err(ServiceError::InvalidAdmission);
                 }
                 Some(_) => {}
                 None => {
-                    validated.insert(model, provider);
+                    validated.insert(model, route);
                 }
             }
         }
@@ -262,7 +343,13 @@ impl ProviderRoutes {
     }
 
     pub fn provider_for(&self, model: &str) -> Option<&str> {
-        self.routes.get(model).map(String::as_str)
+        self.routes.get(model).map(|route| route.provider.as_str())
+    }
+
+    pub fn price_for(&self, model: &str) -> Option<&PriceRow> {
+        self.routes
+            .get(model)
+            .and_then(|route| route.price.as_ref())
     }
 }
 
@@ -275,6 +362,8 @@ pub struct TransportService {
     /// its expiry passes.
     leases: HashMap<RequestIdentity, LiveLease>,
     replay_store: CultCache,
+    spend_totals: BTreeMap<(String, String, String), SpendTotals>,
+    spend_snapshot: SpendSnapshot,
     max_expiry_skew_ms: u64,
     routes: ProviderRoutes,
 }
@@ -322,10 +411,13 @@ impl TransportService {
             .register_entry_type::<ReplayRecord>()
             .map_err(replay_store_error)?;
         replay_store
+            .register_entry_type::<MonthlySpendRecord>()
+            .map_err(replay_store_error)?;
+        replay_store
             .add_generic_backing_store(store)
             .map_err(replay_store_error)?;
-        // A record of any other type id (the dollar era's v2 included) has no
-        // registered schema, so the pull fails and the store is refused.
+        // A record of any other type id (the dollar era's v2 and v3 included)
+        // has no registered schema, so the pull fails and the store is refused.
         replay_store
             .pull_all_backing_stores()
             .map_err(replay_store_error)?;
@@ -351,19 +443,59 @@ impl TransportService {
                 return Err(ServiceError::ReplayCallerKeyMismatch);
             }
         }
+
+        let mut spend_totals = BTreeMap::new();
+        for (key, record) in replay_store
+            .get_all_with_keys::<MonthlySpendRecord>()
+            .map_err(replay_store_error)?
+        {
+            if require_id(&record.caller_runtime_id, "spend.caller").is_err()
+                || record.caller_runtime_id.len() > MAX_IDENTITY_BYTES
+                || require_id(&record.model, "spend.model").is_err()
+                || record.model.len() > MAX_IDENTITY_BYTES
+                || !is_valid_yyyy_mm(&record.month)
+                || key != spend_key(&record.caller_runtime_id, &record.model, &record.month)
+                || record.calls == 0
+                || record.calls.checked_sub(record.calls_without_price).is_none()
+            {
+                return Err(ServiceError::InvalidReplayRecord);
+            }
+            spend_totals.insert(
+                (record.caller_runtime_id, record.model, record.month),
+                SpendTotals {
+                    calls: record.calls,
+                    cost_micro_usd: record.cost_micro_usd,
+                    calls_without_price: record.calls_without_price,
+                },
+            );
+        }
+
+        let spend_snapshot = SpendSnapshot::default();
+        spend_snapshot.replace(spend_rows_from(&spend_totals));
         Ok(Self {
             callers,
             live: HashSet::new(),
             leases: HashMap::new(),
             replay_store,
+            spend_totals,
+            spend_snapshot,
             max_expiry_skew_ms,
             routes,
         })
     }
 
-    /// Answers one sealed usage readout request with the backend's plan quota
-    /// as it stands. Read-only: nothing is recorded. Any admitted caller reads
-    /// it; the usage is the operator's and the callers are all hers.
+    pub fn spend_snapshot(&self) -> SpendSnapshot {
+        self.spend_snapshot.clone()
+    }
+
+    pub fn spend_rows(&self) -> Vec<CallerModelSpend> {
+        spend_rows_from(&self.spend_totals)
+    }
+
+    /// Answers one sealed usage readout request with communal monthly spend
+    /// rows and the backend's plan quota as they stand. Read-only: nothing is
+    /// recorded. Any admitted caller reads every row; the usage is the
+    /// operator's and the callers are all hers.
     /// `max_frame_bytes` bounds the reply like it bounds `complete`'s.
     pub fn usage_readout(
         &self,
@@ -378,7 +510,7 @@ impl TransportService {
             .get(&envelope.caller_runtime_id)
             .ok_or(ServiceError::CallerNotAdmitted)?;
         decrypt_usage_readout_request(envelope, &asker.security)?;
-        let readout = UsageReadout::new(now_unix_ms, plan);
+        let readout = UsageReadout::new(now_unix_ms, self.spend_rows(), plan);
         let sealed = encrypt_usage_readout(
             &envelope.caller_runtime_id,
             &envelope.request_id,
@@ -534,6 +666,7 @@ impl TransportService {
             expires_at_unix_ms: invocation.expires_at_unix_ms,
             state: ReplayState::Active,
         };
+        let price = self.routes.price_for(&invocation.request.model).cloned();
         self.replay_store
             .put(replay_key(&identity), &replay_record)
             .map_err(replay_store_error)?;
@@ -549,6 +682,7 @@ impl TransportService {
                     model: invocation.request.model.clone(),
                     provider,
                     foreign_reasoning_dropped,
+                    cost_micro_usd: None,
                     // Replaced by the backend's outcome in `transported`.
                     outcome: TransportOutcome::Failed {
                         kind: FailureKind::Provider,
@@ -557,17 +691,21 @@ impl TransportService {
                     },
                 },
                 request,
+                started_at_unix_ms: now_unix_ms,
+                price: price.clone(),
             },
             invocation,
             invocation_sha256,
+            started_at_unix_ms: now_unix_ms,
+            price,
         })))
     }
 
-    /// Records a result and seals it. `max_frame_bytes` bounds the frame the
-    /// sealed envelope travels in (its carriage): a result whose sealed envelope
-    /// does not fit is recorded as the typed `result_size` failure instead, so
-    /// no completed record is ever undeliverable and a retry replays bytes
-    /// that fit.
+    /// Records a result and its monthly spend row atomically, then seals the
+    /// result. `max_frame_bytes` bounds the frame the sealed envelope travels
+    /// in (its carriage): a result whose sealed envelope does not fit is
+    /// recorded as the typed `result_size` failure instead, so no completed
+    /// record is ever undeliverable and a retry replays bytes that fit.
     pub fn complete(
         &mut self,
         claim: ExecutionClaim,
@@ -600,15 +738,19 @@ impl TransportService {
         let connection_key_epoch = caller.connection_key_epoch;
         let foreign_reasoning_dropped = claim.call.receipt.foreign_reasoning_dropped;
         // A result the service refuses (not a transported result, not bound to
-        // this invocation, or carrying a provider tag or drop count the call
-        // did not derive) is answered like an oversized one: a typed failure
-        // is recorded and the slot released, so the caller gets an answer and
-        // a retry replays it.
-        let response = if self.admits_result(&result, &claim) {
+        // this invocation, or carrying a provider tag, drop count, or cost the
+        // call did not derive) is answered like an oversized one: a typed
+        // failure is recorded and the slot released, so the caller gets an
+        // answer and a retry replays it.
+        let (recorded_cost, response) = if self.admits_result(&result, &claim) {
+            let TransportDisposition::Transported { receipt, .. } = &result.disposition else {
+                unreachable!("admits_result requires Transported");
+            };
+            let admitted_cost = receipt.cost_micro_usd;
             let sealed = encrypt_result(&result, &security).inspect_err(|_| {
                 self.live.remove(&identity);
             })?;
-            if fits_frame(&sealed, max_frame_bytes)? {
+            let response = if fits_frame(&sealed, max_frame_bytes)? {
                 sealed
             } else {
                 // Nothing is recorded when even the stand-in cannot be
@@ -624,9 +766,10 @@ impl TransportService {
                 .inspect_err(|_| {
                     self.live.remove(&identity);
                 })?
-            }
+            };
+            (admitted_cost, response)
         } else {
-            seal_stand_in(
+            let response = seal_stand_in(
                 invocation,
                 &security,
                 max_frame_bytes,
@@ -635,7 +778,8 @@ impl TransportService {
             )
             .inspect_err(|_| {
                 self.live.remove(&identity);
-            })?
+            })?;
+            (None, response)
         };
         let replay_record = ReplayRecord {
             caller_runtime_id: identity.caller_runtime_id.clone(),
@@ -647,22 +791,73 @@ impl TransportService {
                 response: response.clone(),
             },
         };
-        // A failed write frees the caller's slot and answers the typed store
-        // failure; the Active record stays, so a retry is told the request is
-        // indeterminate.
-        self.replay_store
-            .put(replay_key(&identity), &replay_record)
+        let month = utc_month_string(claim.started_at_unix_ms);
+        let spend_tuple = (
+            identity.caller_runtime_id.clone(),
+            invocation.request.model.clone(),
+            month.clone(),
+        );
+        let prev = self
+            .spend_totals
+            .get(&spend_tuple)
+            .copied()
+            .unwrap_or_default();
+        let next_totals = SpendTotals {
+            calls: prev.calls.saturating_add(1),
+            cost_micro_usd: prev
+                .cost_micro_usd
+                .saturating_add(recorded_cost.unwrap_or(0)),
+            calls_without_price: prev
+                .calls_without_price
+                .saturating_add(u64::from(recorded_cost.is_none())),
+        };
+        let spend_record = MonthlySpendRecord {
+            caller_runtime_id: identity.caller_runtime_id.clone(),
+            model: invocation.request.model.clone(),
+            month,
+            calls: next_totals.calls,
+            cost_micro_usd: next_totals.cost_micro_usd,
+            calls_without_price: next_totals.calls_without_price,
+        };
+        let (replay_entry, _) = self
+            .replay_store
+            .prepare_entry(replay_key(&identity), &replay_record)
             .map_err(replay_store_error)
             .inspect_err(|_| {
                 self.live.remove(&identity);
             })?;
+        let (spend_entry, _) = self
+            .replay_store
+            .prepare_entry(
+                spend_key(
+                    &spend_record.caller_runtime_id,
+                    &spend_record.model,
+                    &spend_record.month,
+                ),
+                &spend_record,
+            )
+            .map_err(replay_store_error)
+            .inspect_err(|_| {
+                self.live.remove(&identity);
+            })?;
+        // A failed batch write frees the caller's slot and answers the typed
+        // store failure; both the Active replay record and prior monthly spend
+        // stay untouched, so a retry is told the request is indeterminate.
+        self.replay_store
+            .put_prepared_batch(vec![replay_entry, spend_entry])
+            .map_err(replay_store_error)
+            .inspect_err(|_| {
+                self.live.remove(&identity);
+            })?;
+        self.spend_totals.insert(spend_tuple, next_totals);
+        self.spend_snapshot.replace(self.spend_rows());
         self.live.remove(&identity);
         Ok(response)
     }
 
     /// Whether `result` is the answer to this claim's call: transported,
-    /// bound to the caller's invocation, and carrying the provider tag and
-    /// drop count the service derived.
+    /// bound to the caller's invocation, and carrying the provider tag, drop
+    /// count, and derived cost the service owns.
     fn admits_result(&self, result: &TransportResult, claim: &ExecutionClaim) -> bool {
         let TransportDisposition::Transported { receipt, .. } = &result.disposition else {
             return false;
@@ -673,6 +868,12 @@ impl TransportService {
         result.validate_against(&claim.invocation).is_ok()
             && receipt.provider == provider
             && receipt.foreign_reasoning_dropped == claim.call.receipt.foreign_reasoning_dropped
+            && receipt.cost_micro_usd
+                == expected_cost(
+                    &receipt.outcome,
+                    claim.price.as_ref(),
+                    claim.started_at_unix_ms,
+                )
     }
 
     fn reply_refusal(
@@ -785,6 +986,7 @@ fn stand_in_failure(
                 model: model.to_string(),
                 provider: STAND_IN_PROVIDER.to_string(),
                 foreign_reasoning_dropped,
+                cost_micro_usd: None,
                 outcome: TransportOutcome::Failed {
                     kind,
                     message: message.to_string(),
@@ -823,6 +1025,43 @@ fn partition_reasoning(
     Ok((filtered, dropped))
 }
 
+fn expected_cost(
+    outcome: &TransportOutcome,
+    price: Option<&PriceRow>,
+    started_at_unix_ms: u64,
+) -> Option<u64> {
+    let price = price?;
+    let usage = outcome.usage()?;
+    Some(price.cost_micro_usd(usage, started_at_unix_ms))
+}
+
+fn spend_rows_from(
+    totals: &BTreeMap<(String, String, String), SpendTotals>,
+) -> Vec<CallerModelSpend> {
+    totals
+        .iter()
+        .map(|((caller, model, month), totals)| CallerModelSpend {
+            caller: caller.clone(),
+            model: model.clone(),
+            month: month.clone(),
+            calls: totals.calls,
+            cost_micro_usd: totals.cost_micro_usd,
+            calls_without_price: totals.calls_without_price,
+        })
+        .collect()
+}
+
+fn is_valid_yyyy_mm(month: &str) -> bool {
+    let bytes = month.as_bytes();
+    if bytes.len() != 7 || bytes[4] != b'-' {
+        return false;
+    }
+    if !bytes[0..4].iter().all(u8::is_ascii_digit) || !bytes[5..7].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    matches!(month[5..7].parse::<u8>(), Ok(1..=12))
+}
+
 fn replay_key(identity: &RequestIdentity) -> String {
     let mut hasher = Sha256::new();
     hasher.update((identity.caller_runtime_id.len() as u64).to_be_bytes());
@@ -830,6 +1069,18 @@ fn replay_key(identity: &RequestIdentity) -> String {
     hasher.update((identity.request_id.len() as u64).to_be_bytes());
     hasher.update(identity.request_id.as_bytes());
     hex(hasher.finalize().into())
+}
+
+fn spend_key(caller_runtime_id: &str, model: &str, month: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"spend:");
+    hasher.update((caller_runtime_id.len() as u64).to_be_bytes());
+    hasher.update(caller_runtime_id.as_bytes());
+    hasher.update((model.len() as u64).to_be_bytes());
+    hasher.update(model.as_bytes());
+    hasher.update((month.len() as u64).to_be_bytes());
+    hasher.update(month.as_bytes());
+    format!("spend:{}", hex(hasher.finalize().into()))
 }
 
 fn hex(digest: [u8; 32]) -> String {
@@ -1437,7 +1688,7 @@ mod tests {
 
     #[test]
     fn a_readout_frame_check_is_inclusive_of_the_serialized_envelope() {
-        let readout = UsageReadout::new(1, PlanQuotaSnapshot::default());
+        let readout = UsageReadout::new(1, Vec::new(), PlanQuotaSnapshot::default());
         let envelope = encrypt_usage_readout(CALLER, "sized", &readout, &security(KEY)).unwrap();
         let size = encode_usage_readout_response_frame(&envelope)
             .unwrap()
@@ -2126,7 +2377,7 @@ mod tests {
     fn a_dollar_era_replay_store_is_refused_at_open() {
         use cultcache_rs::{CultCache, DatabaseEntry, OwnedRedbMessagePackBackingStore};
 
-        // A record under the dollar era's type id, in the dollar era's shape.
+        // A record under the dollar era's v2 type id, in the dollar era's shape.
         #[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
         #[cultcache(type = "gamecult.model.replay_record.v2")]
         struct DollarEraRecord {
@@ -2159,6 +2410,39 @@ mod tests {
             TransportService::open(&store.path, routes(), [caller(CALLER, KEY, 1)], 5_000),
             Err(ServiceError::ReplayStore(_))
         ));
+
+        // A v3 replay store from v4 wire is also refused on v5 open.
+        #[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
+        #[cultcache(type = "gamecult.model.replay_record.v3")]
+        struct V3ReplayRecord {
+            #[cultcache(key = 0)]
+            caller_runtime_id: String,
+            #[cultcache(key = 1)]
+            request_id: String,
+        }
+        let v3_store = TestStore::new();
+        {
+            let mut cache = CultCache::new();
+            cache.register_entry_type::<V3ReplayRecord>().unwrap();
+            cache
+                .add_generic_backing_store(
+                    OwnedRedbMessagePackBackingStore::new(&v3_store.path).unwrap(),
+                )
+                .unwrap();
+            cache
+                .put(
+                    "v3".to_string(),
+                    &V3ReplayRecord {
+                        caller_runtime_id: CALLER.to_string(),
+                        request_id: "req-1".to_string(),
+                    },
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            TransportService::open(&v3_store.path, routes(), [caller(CALLER, KEY, 1)], 5_000),
+            Err(ServiceError::ReplayStore(_))
+        ));
     }
 
     #[test]
@@ -2167,12 +2451,26 @@ mod tests {
         let mut service = open_service(&store, 4);
         let (claim, _) = claim_for(&mut service, "request-1");
         let plan = plan_of(80, "allowed", 1_793_307_000_000);
-        // In flight, completed, asked by either caller: the same plan.
-        let readout = readout_as(&service, CALLER, KEY, plan.clone(), FRAME).unwrap();
-        assert_eq!(readout.at_unix_ms, 1_500);
-        assert_eq!(readout.plan_quota, plan.windows);
+        // In flight, completed, asked by either caller: the same plan, and
+        // committed spend is communal once completed.
+        let before = readout_as(&service, CALLER, KEY, plan.clone(), FRAME).unwrap();
+        assert_eq!(before.at_unix_ms, 1_500);
+        assert_eq!(before.plan_quota, plan.windows);
+        assert!(before.spend.is_empty());
         let result = text_result(claim.call(), "done");
         service.complete(*claim, result, FRAME).unwrap();
+        let after = readout_as(&service, CALLER, KEY, plan.clone(), FRAME).unwrap();
+        assert_eq!(
+            after.spend,
+            vec![CallerModelSpend {
+                caller: CALLER.to_string(),
+                model: "gpt-5.4".to_string(),
+                month: "1970-01".to_string(),
+                calls: 1,
+                cost_micro_usd: 0,
+                calls_without_price: 1,
+            }]
+        );
         let ghostlight = readout_as(
             &service,
             "ghostlight-yggdrasil",
@@ -2181,7 +2479,7 @@ mod tests {
             FRAME,
         )
         .unwrap();
-        assert_eq!(ghostlight, readout);
+        assert_eq!(ghostlight, after);
         // A key that belongs to no admitted caller reads nothing.
         assert!(readout_as(&service, "ghostlight-yggdrasil", KEY, plan, FRAME).is_err());
     }
@@ -2271,6 +2569,7 @@ mod tests {
     #[test]
     fn a_failed_completion_write_answers_the_store_failure_and_frees_the_slot() {
         let store = FlakyStore::new(1);
+        let reopened_backing = store.clone();
         let allowance = store.allowance();
         let mut service =
             TransportService::with_store(store, routes(), [caller(CALLER, KEY, 1)], 5_000).unwrap();
@@ -2280,6 +2579,8 @@ mod tests {
             service.complete(*claim, result, FRAME),
             Err(ServiceError::ReplayStore(_))
         ));
+        assert!(service.spend_rows().is_empty());
+        assert!(service.spend_snapshot().snapshot().is_empty());
         // The slot is free (one concurrent request is admitted), and the retry
         // of the unfinished id is told it is indeterminate, not in flight.
         allowance.store(10, std::sync::atomic::Ordering::SeqCst);
@@ -2287,6 +2588,15 @@ mod tests {
             .begin_unplanned(&raw_envelope(&invocation), 1_000, FRAME)
             .unwrap();
         assert_eq!(refusal_of(again, &invocation), Refusal::Indeterminate);
+        let reopened = TransportService::with_store(
+            reopened_backing,
+            routes(),
+            [caller(CALLER, KEY, 1)],
+            5_000,
+        )
+        .unwrap();
+        assert!(reopened.spend_rows().is_empty());
+        assert!(reopened.spend_snapshot().snapshot().is_empty());
         let _ = claim_for(&mut service, "request-2");
     }
 
@@ -2776,5 +3086,352 @@ mod tests {
             panic!("expected persisted stand-in replay");
         };
         assert_eq!(replayed_stand_in, stand_in_one);
+    }
+
+    #[test]
+    fn cut5a_monthly_spend_and_no_gating_invariants() {
+        use crate::price::{PriceBand, PriceRow, TokenRates, Weekday};
+
+        let price = PriceRow {
+            base: TokenRates {
+                input: 270_000,
+                cache_read: 27_000,
+                cache_write: 0,
+                output: 1_100_000,
+            },
+            bands: vec![PriceBand {
+                weekdays: vec![
+                    Weekday::Mon,
+                    Weekday::Tue,
+                    Weekday::Wed,
+                    Weekday::Thu,
+                    Weekday::Fri,
+                ],
+                utc_hours: vec![1, 2, 3, 6, 7, 8, 9],
+                rates: TokenRates {
+                    input: 540_000,
+                    cache_read: 54_000,
+                    cache_write: 0,
+                    output: 2_200_000,
+                },
+            }],
+        };
+
+        let mut bad_price = price.clone();
+        bad_price.bands[0].utc_hours = vec![24];
+        assert!(matches!(
+            ProviderRoutes::with_prices([(
+                "priced".to_string(),
+                "p".to_string(),
+                Some(bad_price),
+            )]),
+            Err(ServiceError::InvalidAdmission)
+        ));
+        assert!(matches!(
+            ProviderRoutes::with_prices([
+                ("priced".to_string(), "p".to_string(), Some(price.clone())),
+                ("priced".to_string(), "p".to_string(), None),
+            ]),
+            Err(ServiceError::InvalidAdmission)
+        ));
+
+        let store = TestStore::new();
+        let routes = ProviderRoutes::with_prices([
+            ("priced".to_string(), "p".to_string(), Some(price.clone())),
+            ("unpriced".to_string(), "p".to_string(), None),
+        ])
+        .unwrap();
+        let admission = CallerAdmission::new(
+            CALLER,
+            KEY,
+            1,
+            ["priced".to_string(), "unpriced".to_string()],
+            4,
+            64 * 1024,
+            32_768,
+        )
+        .unwrap();
+        let mut service =
+            TransportService::open(&store.path, routes.clone(), [admission], 5_000).unwrap();
+        let snapshot = service.spend_snapshot();
+        assert!(snapshot.snapshot().is_empty());
+
+        let usage = Usage {
+            input_tokens: 1_500,
+            cache_read_tokens: 4_000,
+            cache_write_tokens: 0,
+            output_tokens: 750,
+            reasoning_tokens: Some(300),
+        };
+        let begin_model = |svc: &mut TransportService, model: &str, id: &str, now: u64| {
+            let mut req = invocation_for(CALLER, id).request;
+            req.model = model.to_string();
+            let inv = TransportInvocation::new(CALLER, now + 1_000, [7; 32], req).unwrap();
+            let TransportAdmission::Execute(claim) =
+                svc.begin_unplanned(&raw_envelope(&inv), now, FRAME).unwrap()
+            else {
+                panic!("expected execution");
+            };
+            (claim, inv)
+        };
+
+        // Tuesday 2026-12-08T02:30:00Z -> peak (2_676 micro-USD).
+        let tue_peak_ms = (20_795 * 86_400 + 2 * 3_600 + 30 * 60) * 1_000;
+        let (c1, inv1) = begin_model(&mut service, "priced", "peak-1", tue_peak_ms);
+        let r1 = c1.call().transported(
+            Vec::new(),
+            TransportOutcome::Completed {
+                provider_response_id: Some("resp-1".to_string()),
+                stop_reason: StopReason::EndTurn,
+                usage: usage.clone(),
+            },
+        );
+        let env1 = service.complete(*c1, r1, FRAME).unwrap();
+        let TransportDisposition::Transported { receipt: rc1, .. } =
+            decrypt_result(&env1, &security(KEY), &inv1).unwrap().disposition
+        else {
+            panic!("expected transported");
+        };
+        assert_eq!(rc1.cost_micro_usd, Some(2_676));
+
+        // Tuesday 2026-12-08T12:00:00Z -> off-peak (1_338 micro-USD), oversized
+        // result shrunk to ResultSize stand-in still counts the admitted cost!
+        let tue_off_peak_ms = (20_795 * 86_400 + 12 * 3_600) * 1_000;
+        let (c2, inv2) = begin_model(&mut service, "priced", "off-peak-big", tue_off_peak_ms);
+        let r2 = c2.call().transported(
+            vec![TransportEvent {
+                sequence: 0,
+                payload: TransportEventPayload::TextDelta {
+                    text: "x".repeat(4_000),
+                },
+            }],
+            TransportOutcome::Completed {
+                provider_response_id: Some("resp-2".to_string()),
+                stop_reason: StopReason::EndTurn,
+                usage: usage.clone(),
+            },
+        );
+        let env2 = service.complete(*c2, r2, 2_000).unwrap();
+        let TransportDisposition::Transported { receipt: rc2, .. } =
+            decrypt_result(&env2, &security(KEY), &inv2).unwrap().disposition
+        else {
+            panic!("expected transported stand-in");
+        };
+        assert_eq!(rc2.provider, STAND_IN_PROVIDER);
+        assert_eq!(rc2.cost_micro_usd, None);
+
+        // Priced model with Failed { usage: None } -> cost_micro_usd None, counts in calls_without_price.
+        let (c3, inv3) = begin_model(&mut service, "priced", "failed-no-usage", tue_off_peak_ms);
+        let r3 = c3.call().transported(
+            Vec::new(),
+            TransportOutcome::Failed {
+                kind: FailureKind::Unavailable,
+                message: "down".to_string(),
+                usage: None,
+            },
+        );
+        let env3 = service.complete(*c3, r3, FRAME).unwrap();
+        let TransportDisposition::Transported { receipt: rc3, .. } =
+            decrypt_result(&env3, &security(KEY), &inv3).unwrap().disposition
+        else {
+            panic!("expected transported failure");
+        };
+        assert_eq!(rc3.cost_micro_usd, None);
+
+        // Unpriced model -> cost_micro_usd None, counts in calls_without_price.
+        let (c4, inv4) = begin_model(&mut service, "unpriced", "unpriced-1", tue_off_peak_ms);
+        let r4 = c4.call().transported(
+            Vec::new(),
+            TransportOutcome::Completed {
+                provider_response_id: None,
+                stop_reason: StopReason::EndTurn,
+                usage,
+            },
+        );
+        let env4 = service.complete(*c4, r4, FRAME).unwrap();
+        let TransportDisposition::Transported { receipt: rc4, .. } =
+            decrypt_result(&env4, &security(KEY), &inv4).unwrap().disposition
+        else {
+            panic!("expected transported unpriced");
+        };
+        assert_eq!(rc4.cost_micro_usd, None);
+
+        // Replay (exact AND narrowed-frame rewrite) must never double-count.
+        assert_eq!(
+            service
+                .begin_unplanned(&raw_envelope(&inv1), tue_peak_ms, FRAME)
+                .unwrap(),
+            TransportAdmission::Reply(env1)
+        );
+        let narrowed = service
+            .begin_unplanned(&raw_envelope(&inv1), tue_peak_ms, 512)
+            .unwrap();
+        assert!(matches!(narrowed, TransportAdmission::Reply(_)));
+
+        let expected = vec![
+            CallerModelSpend {
+                caller: CALLER.to_string(),
+                model: "priced".to_string(),
+                month: "2026-12".to_string(),
+                calls: 3,
+                cost_micro_usd: 2_676 + 1_338,
+                calls_without_price: 1,
+            },
+            CallerModelSpend {
+                caller: CALLER.to_string(),
+                model: "unpriced".to_string(),
+                month: "2026-12".to_string(),
+                calls: 1,
+                cost_micro_usd: 0,
+                calls_without_price: 1,
+            },
+        ];
+        assert_eq!(service.spend_rows(), expected);
+        assert_eq!(snapshot.snapshot(), expected);
+        let readout = readout_as(&service, CALLER, KEY, PlanQuotaSnapshot::default(), FRAME).unwrap();
+        assert_eq!(readout.spend, expected);
+        drop(service);
+
+        // Reopen persists spend totals and matches spend_snapshot + usage_readout.
+        let admission = CallerAdmission::new(
+            CALLER,
+            KEY,
+            1,
+            ["priced".to_string(), "unpriced".to_string()],
+            4,
+            64 * 1024,
+            32_768,
+        )
+        .unwrap();
+        let reopened = TransportService::open(&store.path, routes, [admission], 5_000).unwrap();
+        assert_eq!(reopened.spend_rows(), expected);
+        assert_eq!(reopened.spend_snapshot().snapshot(), expected);
+        assert_eq!(
+            readout_as(&reopened, CALLER, KEY, PlanQuotaSnapshot::default(), FRAME)
+                .unwrap()
+                .spend,
+            expected
+        );
+        drop(reopened);
+
+        // Corrupted MonthlySpendRecord rows are refused at open.
+        for bad_case in [
+            ("wrong-key".to_string(), CALLER, "priced", "2026-12", 1_u64, 0_u64, 0_u64),
+            (spend_key(CALLER, "priced", "2026-13"), CALLER, "priced", "2026-13", 1, 0, 0),
+            (spend_key(CALLER, "priced", "2026-12"), CALLER, "priced", "2026-12", 0, 0, 0),
+            (spend_key(CALLER, "priced", "2026-12"), CALLER, "priced", "2026-12", 1, 0, 2),
+            (spend_key("", "priced", "2026-12"), "", "priced", "2026-12", 1, 0, 0),
+        ] {
+            let bad_store = TestStore::new();
+            let mut cache = CultCache::new();
+            cache.register_entry_type::<ReplayRecord>().unwrap();
+            cache.register_entry_type::<MonthlySpendRecord>().unwrap();
+            cache
+                .add_generic_backing_store(
+                    OwnedRedbMessagePackBackingStore::new(&bad_store.path).unwrap(),
+                )
+                .unwrap();
+            cache.pull_all_backing_stores().unwrap();
+            cache
+                .put(
+                    bad_case.0,
+                    &MonthlySpendRecord {
+                        caller_runtime_id: bad_case.1.to_string(),
+                        model: bad_case.2.to_string(),
+                        month: bad_case.3.to_string(),
+                        calls: bad_case.4,
+                        cost_micro_usd: bad_case.5,
+                        calls_without_price: bad_case.6,
+                    },
+                )
+                .unwrap();
+            drop(cache);
+            assert!(matches!(
+                TransportService::open(&bad_store.path, routes(), [caller(CALLER, KEY, 1)], 5_000),
+                Err(ServiceError::InvalidReplayRecord)
+            ));
+        }
+
+        // Extreme spend totals (u64::MAX - 10) still admit, execute, and saturate cleanly.
+        let extreme_store = TestStore::new();
+        {
+            let mut cache = CultCache::new();
+            cache.register_entry_type::<ReplayRecord>().unwrap();
+            cache.register_entry_type::<MonthlySpendRecord>().unwrap();
+            cache
+                .add_generic_backing_store(
+                    OwnedRedbMessagePackBackingStore::new(&extreme_store.path).unwrap(),
+                )
+                .unwrap();
+            cache.pull_all_backing_stores().unwrap();
+            cache
+                .put(
+                    spend_key(CALLER, "gpt-5.4", "2026-12"),
+                    &MonthlySpendRecord {
+                        caller_runtime_id: CALLER.to_string(),
+                        model: "gpt-5.4".to_string(),
+                        month: "2026-12".to_string(),
+                        calls: 99,
+                        cost_micro_usd: u64::MAX - 10,
+                        calls_without_price: 0,
+                    },
+                )
+                .unwrap();
+        }
+        let mut extreme = TransportService::open(
+            &extreme_store.path,
+            ProviderRoutes::with_prices([(
+                "gpt-5.4".to_string(),
+                "fixture-sse".to_string(),
+                Some(PriceRow {
+                    base: TokenRates {
+                        input: 1_000_000,
+                        cache_read: 0,
+                        cache_write: 0,
+                        output: 1_000_000,
+                    },
+                    bands: Vec::new(),
+                }),
+            )])
+            .unwrap(),
+            [caller(CALLER, KEY, 4)],
+            5_000,
+        )
+        .unwrap();
+        let mut req = invocation_for(CALLER, "extreme-ok").request;
+        req.model = "gpt-5.4".to_string();
+        let inv = TransportInvocation::new(CALLER, tue_off_peak_ms + 1_000, [7; 32], req).unwrap();
+        let TransportAdmission::Execute(claim) = extreme
+            .begin_unplanned(&raw_envelope(&inv), tue_off_peak_ms, FRAME)
+            .unwrap()
+        else {
+            panic!("extreme spend total must never refuse admission");
+        };
+        let res = claim.call().transported(
+            Vec::new(),
+            TransportOutcome::Completed {
+                provider_response_id: None,
+                stop_reason: StopReason::EndTurn,
+                usage: Usage {
+                    input_tokens: 100,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    output_tokens: 0,
+                    reasoning_tokens: None,
+                },
+            },
+        );
+        extreme.complete(*claim, res, FRAME).unwrap();
+        assert_eq!(
+            extreme.spend_rows(),
+            vec![CallerModelSpend {
+                caller: CALLER.to_string(),
+                model: "gpt-5.4".to_string(),
+                month: "2026-12".to_string(),
+                calls: 100,
+                cost_micro_usd: u64::MAX,
+                calls_without_price: 0,
+            }]
+        );
     }
 }
