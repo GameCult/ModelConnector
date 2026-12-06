@@ -3266,7 +3266,7 @@ mod tests {
             service
                 .begin_unplanned(&raw_envelope(&inv1), tue_peak_ms, FRAME)
                 .unwrap(),
-            TransportAdmission::Reply(env1)
+            TransportAdmission::Reply(env1.clone())
         );
         let TransportAdmission::Reply(narrowed) = service
             .begin_unplanned(&raw_envelope(&inv1), tue_peak_ms, 2_000)
