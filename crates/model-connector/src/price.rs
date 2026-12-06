@@ -229,7 +229,7 @@ mod tests {
             );
         }
 
-        // 400-year leap boundary (2000-02-29, Tuesday) and 100-year non-leap boundary (2100-01-01, Friday).
+        // 400-year leap boundary (2000-02-29, 2000-03-01) and 100-year non-leap boundary (2100-03-01).
         assert_eq!(
             utc_parts(11_016 * 86_400 * 1_000),
             UtcParts {
@@ -241,12 +241,22 @@ mod tests {
             }
         );
         assert_eq!(
-            utc_parts(47_482 * 86_400 * 1_000),
+            utc_parts(11_017 * 86_400 * 1_000),
+            UtcParts {
+                year: 2000,
+                month: 3,
+                day: 1,
+                weekday: Weekday::Wed,
+                hour: 0,
+            }
+        );
+        assert_eq!(
+            utc_parts(47_541 * 86_400 * 1_000),
             UtcParts {
                 year: 2100,
-                month: 1,
+                month: 3,
                 day: 1,
-                weekday: Weekday::Fri,
+                weekday: Weekday::Mon,
                 hour: 0,
             }
         );
