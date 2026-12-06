@@ -7,7 +7,8 @@ credential, so no project wires its own provider calls.
 The connector gates nothing in dollars. It holds the provider credentials and subscription token, lends leases, derives optional per-call micro-USD visibility on receipts, and publishes communal monthly caller/model spend alongside the plan's usage windows (`usage_readout`, `claude_usage_readout` on the lease socket, and `plan_quota` on every lease grant) for the minds to read and decide their own burn. The one usage-derived refusal is the provider's own (`ProviderRejected`), repeated until its reset.
 
 Status: the `model-connector` crate and the `claude-connector` backend crate and binary are live
-(`claude-connector serve|config|ask`); an OpenAI-compatible connector is not written.
+(`claude-connector serve|config|ask|lease run`), with `RouterBackend` serving `ClaudeCodeBackend`,
+`MessagesBackend`, and `OpenAiChatBackend`.
 
 ## Entry points
 
@@ -42,11 +43,11 @@ Crate `crates/model-connector`:
 
 Crate `crates/claude-connector` (library and the `claude-connector` binary that wires it to `serve`):
 
-- `RouterBackend` routes each configured `ModelRow` in the CultCache `gamecult.model_connector.connector_config.v4`
+- `RouterBackend` is the connector's sole `ProviderBackend` implementation: it routes each configured `ModelRow` in the CultCache `gamecult.model_connector.connector_config.v4`
   document to its configured `ProviderEntry` (`ProviderWire::AnthropicMessages`, `ProviderWire::OpenAiChat`, or
   `ProviderWire::ClaudeCodeCli`), enforces per-model `ModelRow` policies (`upstream`, `efforts`, `unset_effort`,
   `forced_tool_choice`, `output_schema`, `strict_tools`), and isolates `ReasoningState` by provider entry id.
-- `ClaudeCodeBackend` implements `ProviderBackend` for `ProviderWire::ClaudeCodeCli` by driving the
+- `ClaudeCodeBackend` serves `ProviderWire::ClaudeCodeCli` (dispatched by `RouterBackend`) by driving the
   unmodified `claude` binary, one child per call, in print stream-json mode with no tools, no MCP
   servers, no settings sources and the system prompt replaced. Tool-less turns only: a request
   with tools or a final tool result is refused before any spawn. A request's output schema goes
@@ -54,10 +55,10 @@ Crate `crates/claude-connector` (library and the `claude-connector` binary that 
 - Reasoning state is a session handle (`ClaudeCodeHandle`) authenticated with a connector secret
   and bound to the caller it was minted for; a handle that cannot be proven to match the request
   and its caller re-seeds from the caller's transcript, and every resume forks.
-- `MessagesBackend` implements `ProviderBackend` for `ProviderWire::AnthropicMessages` (one
+- `MessagesBackend` serves `ProviderWire::AnthropicMessages` (one
   non-streaming `POST /v1/messages` per call: tools, tool calls and results, thinking blocks,
   `cache_control`, and cache read/write usage; optional `x-api-key` credential). `OpenAiChatBackend`
-  implements `ProviderBackend` for `ProviderWire::OpenAiChat` (non-streaming chat completions with
+  serves `ProviderWire::OpenAiChat` (non-streaming chat completions with
   `reasoning_content` replay and `Bearer` credential when configured). Neither HTTP wire has a
   plan: `plan_quota` comes only from a `ClaudeCodeCli` meter, and only a config with a `ClaudeCodeCli`
   provider lends token leases.

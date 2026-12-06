@@ -214,31 +214,91 @@ fn v2_config_is_refused_at_load() {
     assert!(matches!(load_config(&path), Err(ConfigError::Store)));
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct V3ModelRow {
+    id: String,
+    provider: String,
+    upstream: String,
+    efforts: EffortMap,
+    unset_effort: Option<String>,
+    forced_tool_choice: ForcedToolChoice,
+    output_schema: OutputSchemaSupport,
+    strict_tools: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
 #[cultcache(type = "gamecult.model_connector.connector_config.v3")]
 struct V3Config {
     #[cultcache(key = 0)]
     listen: String,
+    #[cultcache(key = 1)]
+    replay_store: PathBuf,
+    #[cultcache(key = 2)]
+    max_frame_bytes: usize,
+    #[cultcache(key = 3)]
+    max_connections: usize,
+    #[cultcache(key = 4)]
+    socket_timeout_ms: u64,
+    #[cultcache(key = 5)]
+    max_expiry_skew_ms: u64,
+    #[cultcache(key = 6)]
+    providers: Vec<ProviderEntry>,
+    #[cultcache(key = 7)]
+    models: Vec<V3ModelRow>,
+    #[cultcache(key = 8)]
+    callers: Vec<CallerConfig>,
+    #[cultcache(key = 9)]
+    lease_socket: Option<PathBuf>,
+    #[cultcache(key = 10)]
+    lease_holders: Vec<LeaseHolderConfig>,
+    #[cultcache(key = 11)]
+    lease_max_ms: u64,
 }
 
 #[test]
 fn v3_config_is_refused_at_load() {
+    assert_eq!(
+        ClaudeConnectorConfig::TYPE,
+        "gamecult.model_connector.connector_config.v4"
+    );
+
     let scratch = Scratch::new();
     let v3_path = scratch.path("v3.cc");
+    let base = valid();
+    let v3 = V3Config {
+        listen: base.listen,
+        replay_store: base.replay_store,
+        max_frame_bytes: base.max_frame_bytes,
+        max_connections: base.max_connections,
+        socket_timeout_ms: base.socket_timeout_ms,
+        max_expiry_skew_ms: base.max_expiry_skew_ms,
+        providers: base.providers,
+        models: base
+            .models
+            .into_iter()
+            .map(|row| V3ModelRow {
+                id: row.id,
+                provider: row.provider,
+                upstream: row.upstream,
+                efforts: row.efforts,
+                unset_effort: row.unset_effort,
+                forced_tool_choice: row.forced_tool_choice,
+                output_schema: row.output_schema,
+                strict_tools: row.strict_tools,
+            })
+            .collect(),
+        callers: base.callers,
+        lease_socket: base.lease_socket,
+        lease_holders: base.lease_holders,
+        lease_max_ms: base.lease_max_ms,
+    };
     {
         let mut cache = CultCache::new();
         cache.register_entry_type::<V3Config>().unwrap();
         cache
             .add_generic_backing_store(SingleFileMessagePackBackingStore::new(&v3_path))
             .unwrap();
-        cache
-            .put(
-                "runtime".to_string(),
-                &V3Config {
-                    listen: "127.0.0.1:7443".to_string(),
-                },
-            )
-            .unwrap();
+        cache.put("runtime".to_string(), &v3).unwrap();
     }
     assert!(matches!(load_config(&v3_path), Err(ConfigError::Store)));
 
@@ -1278,9 +1338,9 @@ fn config_init_and_add_model_price_flags() {
                 "--price-output",
                 "500000",
                 "--price-band",
-                "MON,tue,Wed:0,1:200000:20000:250000:1000000",
+                "MON,TUE,Wed:0,1:200000:20000:250000:1000000",
                 "--price-band",
-                "Thu,FRI,sat,SuN:22,23:150000:15000:0:750000",
+                "Thu,FRI,SaT,SuN:22,23:150000:15000:0:750000",
             ],
         ),
     );
@@ -1475,6 +1535,21 @@ fn config_init_and_add_model_price_flags() {
                 "canary-only-five:1:2:3:4",
             ],
             "canary-only-five",
+        ),
+        (
+            &[
+                "--price-input",
+                "1",
+                "--price-cache-read",
+                "1",
+                "--price-cache-write",
+                "1",
+                "--price-output",
+                "1",
+                "--price-band",
+                "mon:1:2:3:4:5:canary-seventh",
+            ],
+            "canary-seventh",
         ),
         (
             &[
