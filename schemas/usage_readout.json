@@ -16,15 +16,61 @@
     },
     "schema_id": {
       "type": "string"
+    },
+    "spend": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/CallerModelSpend"
+      }
     }
   },
   "additionalProperties": false,
   "required": [
     "schema_id",
     "at_unix_ms",
+    "spend",
     "plan_quota"
   ],
   "$defs": {
+    "CallerModelSpend": {
+      "description": "One caller's committed monthly usage row for a single model in UTC `YYYY-MM`.",
+      "type": "object",
+      "properties": {
+        "caller": {
+          "type": "string"
+        },
+        "calls": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "calls_without_price": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cost_micro_usd": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "model": {
+          "type": "string"
+        },
+        "month": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "caller",
+        "model",
+        "month",
+        "calls",
+        "cost_micro_usd",
+        "calls_without_price"
+      ]
+    },
     "PlanQuota": {
       "description": "One window of the subscription plan, as the provider reported it.",
       "type": "object",
