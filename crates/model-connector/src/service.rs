@@ -2720,7 +2720,7 @@ mod tests {
             if accepted {
                 let service = opened.unwrap();
                 assert_eq!(service.spend_rows().len(), 1);
-                assert_eq!(service.spend_rows()[0].caller_runtime_id, caller_id);
+                assert_eq!(service.spend_rows()[0].caller, caller_id);
                 assert_eq!(service.spend_rows()[0].model, model);
             } else {
                 assert!(matches!(opened, Err(ServiceError::InvalidReplayRecord)));
