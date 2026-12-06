@@ -3388,7 +3388,12 @@ mod tests {
                 .unwrap();
             drop(cache);
             assert!(matches!(
-                TransportService::open(&bad_store.path, routes(), [caller(CALLER, KEY, 1)], 5_000),
+                TransportService::open(
+                    &bad_store.path,
+                    crate::fixtures::routes(),
+                    [caller(CALLER, KEY, 1)],
+                    5_000
+                ),
                 Err(ServiceError::InvalidReplayRecord)
             ));
         }
