@@ -835,17 +835,16 @@ mod tests {
             };
             let result = claim.call().transported(
                 Vec::new(),
-                model_connector::TransportOutcome::Succeeded {
-                    text: "ok".to_string(),
-                    tool_calls: Vec::new(),
+                model_connector::TransportOutcome::Completed {
+                    provider_response_id: Some("resp-1".to_string()),
                     stop_reason: model_connector::StopReason::EndTurn,
-                    usage: Some(model_connector::Usage {
+                    usage: model_connector::Usage {
                         input_tokens: 1_000_000,
                         cache_read_tokens: 0,
                         cache_write_tokens: 0,
                         output_tokens: 500_000,
-                        reasoning_tokens: 0,
-                    }),
+                        reasoning_tokens: None,
+                    },
                 },
             );
             locked.complete(*claim, result, 65_536).unwrap();

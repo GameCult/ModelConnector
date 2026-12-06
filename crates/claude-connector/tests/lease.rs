@@ -749,17 +749,16 @@ fn a_readout_returns_live_communal_spend_rows_across_callers() {
         };
         let result = claim.call().transported(
             Vec::new(),
-            TransportOutcome::Succeeded {
-                text: "ok".to_string(),
-                tool_calls: Vec::new(),
+            TransportOutcome::Completed {
+                provider_response_id: Some("resp-communal".to_string()),
                 stop_reason: StopReason::EndTurn,
-                usage: Some(Usage {
+                usage: Usage {
                     input_tokens: 1_000_000,
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
                     output_tokens: 200_000,
-                    reasoning_tokens: 0,
-                }),
+                    reasoning_tokens: None,
+                },
             },
         );
         service.complete(*claim, result, 65_536).unwrap();
