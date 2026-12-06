@@ -1121,6 +1121,80 @@ fn config_init_rejects_v2_auth_and_conflicting_wire_flags() {
         String::from_utf8_lossy(&cli_with_http_flag.stderr)
     );
     assert!(!scratch.path("connector.cc").exists());
+
+    // `--strict-unsupported` is rejected on AnthropicMessages and ClaudeCodeCli.
+    let scratch = Scratch::new();
+    let anthropic_strict = init(
+        &scratch,
+        &http_init_flags(&scratch, &["--strict-unsupported", "minLength"]),
+    );
+    assert!(!anthropic_strict.status.success());
+    assert!(
+        String::from_utf8_lossy(&anthropic_strict.stderr).contains("--strict-unsupported"),
+        "{}",
+        String::from_utf8_lossy(&anthropic_strict.stderr)
+    );
+    assert!(!scratch.path("connector.cc").exists());
+
+    let scratch = Scratch::new();
+    let cli_strict = init(
+        &scratch,
+        &cli_init_flags(&scratch, &["--strict-unsupported", "minLength"]),
+    );
+    assert!(!cli_strict.status.success());
+    assert!(
+        String::from_utf8_lossy(&cli_strict.stderr).contains("--strict-unsupported"),
+        "{}",
+        String::from_utf8_lossy(&cli_strict.stderr)
+    );
+    assert!(!scratch.path("connector.cc").exists());
+
+    // `--wire openai-chat --strict-unsupported` persists keywords and rejects invalid keywords without writing.
+    let oai_flags = |scratch: &Scratch, extra: &[&str]| -> Vec<String> {
+        let mut flags: Vec<String> = http_init_flags(scratch, extra)
+            .into_iter()
+            .map(|f| {
+                if f == "anthropic-messages" {
+                    "openai-chat".to_string()
+                } else {
+                    f
+                }
+            })
+            .collect();
+        flags.shrink_to_fit();
+        flags
+    };
+
+    let scratch = Scratch::new();
+    let oai_bad = init(
+        &scratch,
+        &oai_flags(&scratch, &["--strict-unsupported", " bad"]),
+    );
+    assert!(!oai_bad.status.success(), "{oai_bad:?}");
+    assert!(!scratch.path("connector.cc").exists());
+
+    let scratch = Scratch::new();
+    let oai_ok = init(
+        &scratch,
+        &oai_flags(
+            &scratch,
+            &[
+                "--strict-unsupported",
+                "minLength",
+                "--strict-unsupported",
+                "maxItems",
+            ],
+        ),
+    );
+    assert!(oai_ok.status.success(), "{oai_ok:?}");
+    let loaded = load_config(&scratch.path("connector.cc")).unwrap();
+    assert!(matches!(
+        &loaded.providers[0].wire,
+        ProviderWire::OpenAiChat {
+            strict_unsupported,
+            ..
+        } if strict_unsupported == &vec!["minLength".to_string(), "maxItems".to_string()]
+    ));
 }
 
 #[test]

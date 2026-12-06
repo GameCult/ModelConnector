@@ -723,6 +723,243 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn strict_tool_schema_rewrite_preserves_provider_request_digest() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        use model_connector::{FailureKind, TransportOutcome};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen_clone = seen.clone();
+        let reply = serde_json::json!({
+            "id": "oai_strict_1",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "done"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 8, "completion_tokens": 2}
+        })
+        .to_string();
+        std::thread::spawn(move || {
+            for _ in 0..1 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let end = header_end.unwrap_or(buf.len());
+                let body: serde_json::Value =
+                    serde_json::from_slice(&buf[end..end + content_len]).unwrap();
+                seen_clone.lock().unwrap().push(body);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    reply.len(),
+                    reply
+                )
+                .unwrap();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("router-strict-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let caller_key_file = dir.join("c1.key");
+        let caller_secret = "caller-1-secret-0123456789abcdef0123456789";
+        std::fs::write(&caller_key_file, caller_secret).unwrap();
+
+        let mut strict_row = row("ds-flash", "oai-entry", "deepseek-chat");
+        strict_row.strict_tools = true;
+        strict_row.output_schema = OutputSchemaSupport::None;
+
+        let cfg = ClaudeConnectorConfig {
+            listen: "127.0.0.1:4111".to_string(),
+            replay_store: dir.join("replay.cc"),
+            max_frame_bytes: 2 << 20,
+            max_connections: 8,
+            socket_timeout_ms: 10_000,
+            max_expiry_skew_ms: 300_000,
+            providers: vec![crate::ProviderEntry {
+                id: "oai-entry".to_string(),
+                credential: None,
+                wire: ProviderWire::OpenAiChat {
+                    base_url: format!("http://{addr}/v1"),
+                    strict_unsupported: vec!["maxLength".into(), "minItems".into()],
+                    deadline_ms: 10_000,
+                    max_response_bytes: 1 << 20,
+                },
+            }],
+            models: vec![strict_row],
+            callers: vec![model_connector::CallerConfig {
+                caller_runtime_id: "c1".to_string(),
+                connection_key_file: caller_key_file,
+                connection_key_epoch: 1,
+                allowed_models: vec!["ds-flash".to_string()],
+                max_concurrent_requests: 2,
+                max_payload_bytes: 1 << 20,
+                max_output_tokens: 4_096,
+            }],
+            lease_socket: None,
+            lease_holders: vec![],
+            lease_max_ms: 60_000,
+        };
+        let router = RouterBackend::from_config(&cfg, Box::new(NoSink)).unwrap();
+
+        let admission = CallerAdmission::new(
+            "c1",
+            caller_secret,
+            1,
+            ["ds-flash".to_string()],
+            2,
+            1 << 20,
+            4_096,
+        )
+        .unwrap();
+        let routes =
+            ProviderRoutes::new([("ds-flash".to_string(), "oai-entry".to_string())]).unwrap();
+        let mut service =
+            TransportService::open(&cfg.replay_store, routes, [admission], 5_000).unwrap();
+        let key = TransportKey::from_connection_secret(caller_secret).unwrap();
+
+        let mut req1 = ProviderRequest::new("r1", "c1", "ds-flash", "Be brief.", 128);
+        req1.input = vec![model_connector::InputItem::UserText {
+            text: "search".to_string(),
+        }];
+        req1.tools = vec![model_connector::ToolDefinition {
+            name: "search".to_string(),
+            description: "Search".to_string(),
+            parameters_json: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "q": {"type": "string", "description": "Query", "maxLength": 80, "pattern": "^[a-z]+$"},
+                    "tags": {"type": "array", "minItems": 1}
+                }
+            })
+            .to_string(),
+        }];
+        let inv1 = TransportInvocation::new("c1", 2_000, [3; 32], req1).unwrap();
+        let env1 = encrypt_invocation(&inv1, &key).unwrap();
+        let TransportAdmission::Execute(claim1) =
+            service.begin(&env1, 1_000, None, 1 << 20).unwrap()
+        else {
+            panic!("expected execute");
+        };
+        let res1 = router.execute(claim1.call());
+        let sealed1 = service.complete(*claim1, res1, 1 << 20).unwrap();
+        let opened1 = decrypt_result(&sealed1, &key, &inv1).unwrap();
+        let TransportDisposition::Transported {
+            receipt: ref receipt1,
+            ..
+        } = opened1.disposition
+        else {
+            panic!("expected transported");
+        };
+        receipt1.validate_against(&inv1).unwrap();
+        assert_eq!(
+            receipt1.provider_request_sha256,
+            inv1.provider_request_sha256
+        );
+        assert!(matches!(
+            receipt1.outcome,
+            TransportOutcome::Completed { .. }
+        ));
+
+        // Second request with structural allOf is refused pre-send without hitting the mock.
+        let mut req2 = ProviderRequest::new("r2", "c1", "ds-flash", "Be brief.", 128);
+        req2.input = vec![model_connector::InputItem::UserText {
+            text: "bad".to_string(),
+        }];
+        req2.tools = vec![model_connector::ToolDefinition {
+            name: "bad_allof".to_string(),
+            description: "Bad".to_string(),
+            parameters_json: serde_json::json!({
+                "type": "object",
+                "allOf": [{"type": "object"}]
+            })
+            .to_string(),
+        }];
+        let inv2 = TransportInvocation::new("c1", 2_000, [4; 32], req2).unwrap();
+        let env2 = encrypt_invocation(&inv2, &key).unwrap();
+        let TransportAdmission::Execute(claim2) =
+            service.begin(&env2, 1_000, None, 1 << 20).unwrap()
+        else {
+            panic!("expected execute");
+        };
+        let res2 = router.execute(claim2.call());
+        let sealed2 = service.complete(*claim2, res2, 1 << 20).unwrap();
+        let opened2 = decrypt_result(&sealed2, &key, &inv2).unwrap();
+        let TransportDisposition::Transported {
+            receipt: ref receipt2,
+            ..
+        } = opened2.disposition
+        else {
+            panic!("expected transported receipt with failure");
+        };
+        assert!(matches!(
+            &receipt2.outcome,
+            TransportOutcome::Failed {
+                kind: FailureKind::InvalidRequest,
+                message,
+                ..
+            } if message.contains("bad_allof") && message.contains("allOf")
+        ));
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let params = &seen[0]["tools"][0]["function"]["parameters"];
+        assert_eq!(seen[0]["tools"][0]["function"]["strict"], true);
+        assert_eq!(
+            params["properties"]["q"],
+            serde_json::json!({
+                "type": "string",
+                "description": "Query (at most 80 characters)",
+                "pattern": "^[a-z]+$"
+            })
+        );
+        assert_eq!(
+            params["properties"]["tags"],
+            serde_json::json!({
+                "type": "array",
+                "description": "(at least 1 item)"
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn from_backends_rejects_untrimmed_cli_provider_id() {
         let cli = ClaudeCodeBackend::new(
             crate::config::ClaudeCodeConfig {

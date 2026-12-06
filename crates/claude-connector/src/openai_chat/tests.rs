@@ -128,12 +128,23 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> Seen {
 }
 
 fn backend(url: String, key: Option<&'static str>) -> OpenAiChatBackend {
+    backend_with_strict_unsupported(url, key, &[])
+}
+
+fn backend_with_strict_unsupported(
+    url: String,
+    key: Option<&'static str>,
+    strict_unsupported: &[&str],
+) -> OpenAiChatBackend {
     OpenAiChatBackend::with_parts(
         OpenAiChatConfig {
             provider_id: PROVIDER.to_string(),
             base_url: url,
             key_credential: key.map(|_| "oai-key".to_string()),
-            strict_unsupported: Vec::new(),
+            strict_unsupported: strict_unsupported
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             deadline: Duration::from_secs(10),
             max_response_bytes: 1 << 20,
         },
@@ -1082,4 +1093,552 @@ fn transport_auth_redirect_proxy_canary_and_http_errors() {
     let (_, slow_outcome) = slow.run_model(&base_request(&row.upstream), &row);
     assert_eq!(failure_of(&slow_outcome).0, FailureKind::Timeout);
     drop(silent);
+}
+
+#[test]
+fn strict_tools_strip_and_describe_keeps_supported_keywords_and_formats_all_constraints() {
+    let ok = |id: &str| {
+        chat_ok(
+            id,
+            json!({"role": "assistant", "content": "ok"}),
+            "stop",
+            json!({"prompt_tokens": 5, "completion_tokens": 2}),
+        )
+    };
+    let (url, seen) = mock(vec![(200, ok("ds-strict")), (200, ok("all-kw"))]);
+
+    // 1. DeepSeek-shaped tool schema: strips maxLength and minItems into descriptions, keeps pattern;
+    // duplicate strict_unsupported entries do not duplicate clauses.
+    let ds_client = backend_with_strict_unsupported(
+        url.clone(),
+        Some(KEY),
+        &[
+            "minLength",
+            "maxLength",
+            "minItems",
+            "maxItems",
+            "maxLength",
+        ],
+    );
+    let ds = deepseek_row();
+    let mut ds_req = base_request(&ds.upstream);
+    ds_req.tools = vec![ToolDefinition {
+        name: "search_items".to_string(),
+        description: "Search items".to_string(),
+        parameters_json: json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "  Search query.  ",
+                    "maxLength": 80,
+                    "pattern": "^[a-z]+$"
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 2
+                }
+            },
+            "required": ["query", "tags"],
+            "additionalProperties": false
+        })
+        .to_string(),
+    }];
+    let (_, ds_outcome) = ds_client.run_model(&ds_req, &ds);
+    assert!(matches!(ds_outcome, TransportOutcome::Completed { .. }));
+
+    // 2. All 12 named keywords (singular/plural 1 vs N, uniqueItems true/false) + fallback,
+    // plus whitespace-only/absent description handling, and output_schema_json untouched.
+    let all_client = backend_with_strict_unsupported(
+        url,
+        Some(KEY),
+        &[
+            "minLength",
+            "maxLength",
+            "minimum",
+            "maximum",
+            "exclusiveMinimum",
+            "exclusiveMaximum",
+            "multipleOf",
+            "minItems",
+            "maxItems",
+            "uniqueItems",
+            "pattern",
+            "format",
+            "contentMediaType",
+        ],
+    );
+    let oai = openai_row();
+    let mut all_req = base_request(&oai.upstream);
+    all_req.output_schema_json = Some(
+        json!({
+            "type": "object",
+            "properties": {"name": {"type": "string", "maxLength": 12}},
+            "required": ["name"],
+            "additionalProperties": false
+        })
+        .to_string(),
+    );
+    all_req.tools = vec![ToolDefinition {
+        name: "everything".to_string(),
+        description: "Exercise all constraints".to_string(),
+        parameters_json: json!({
+            "type": "object",
+            "properties": {
+                "singular_text": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1
+                },
+                "plural_text": {
+                    "type": "string",
+                    "description": "   \t ",
+                    "minLength": 3,
+                    "maxLength": 80,
+                    "pattern": "^[A-Z]+$",
+                    "format": "uuid",
+                    "contentMediaType": "application/json"
+                },
+                "bounds": {
+                    "type": "number",
+                    "description": "Score",
+                    "minimum": -5,
+                    "maximum": 99.5,
+                    "exclusiveMinimum": 0,
+                    "exclusiveMaximum": 100,
+                    "multipleOf": 0.25
+                },
+                "singular_list": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 1,
+                    "uniqueItems": true
+                },
+                "plural_list": {
+                    "type": "array",
+                    "description": "Items",
+                    "minItems": 2,
+                    "maxItems": 5,
+                    "uniqueItems": false
+                },
+                "bad_typed": {
+                    "type": "string",
+                    "minLength": "bad"
+                }
+            }
+        })
+        .to_string(),
+    }];
+    let (_, all_outcome) = all_client.run_model(&all_req, &oai);
+    assert!(matches!(all_outcome, TransportOutcome::Completed { .. }));
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+
+    let ds_tool = &seen[0].body["tools"][0]["function"];
+    assert_eq!(ds_tool["strict"], true);
+    let ds_params = &ds_tool["parameters"];
+    assert_eq!(
+        ds_params["properties"]["query"],
+        json!({
+            "type": "string",
+            "description": "Search query. (at most 80 characters)",
+            "pattern": "^[a-z]+$"
+        })
+    );
+    assert_eq!(
+        ds_params["properties"]["tags"],
+        json!({
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "(at least 2 items)"
+        })
+    );
+
+    let oai_props = &seen[1].body["tools"][0]["function"]["parameters"]["properties"];
+    assert_eq!(
+        oai_props["singular_text"],
+        json!({
+            "type": "string",
+            "description": "(at least 1 character) (at most 1 character)"
+        })
+    );
+    assert_eq!(
+        oai_props["plural_text"],
+        json!({
+            "type": "string",
+            "description": "(at least 3 characters) (at most 80 characters) (pattern: ^[A-Z]+$) (format: uuid) (contentMediaType: \"application/json\")"
+        })
+    );
+    assert_eq!(
+        oai_props["bounds"],
+        json!({
+            "type": "number",
+            "description": "Score (at least -5) (at most 99.5) (greater than 0) (less than 100) (multiple of 0.25)"
+        })
+    );
+    assert_eq!(
+        oai_props["singular_list"],
+        json!({
+            "type": "array",
+            "description": "(at least 1 item) (at most 1 item) (unique items)"
+        })
+    );
+    assert_eq!(
+        oai_props["plural_list"],
+        json!({
+            "type": "array",
+            "description": "Items (at least 2 items) (at most 5 items)"
+        })
+    );
+    assert_eq!(
+        oai_props["bad_typed"],
+        json!({
+            "type": "string",
+            "description": "(minLength: \"bad\")"
+        })
+    );
+    // output_schema_json is never touched by strict_unsupported.
+    assert_eq!(
+        seen[1].body["response_format"]["json_schema"]["schema"]["properties"]["name"]["maxLength"],
+        12
+    );
+}
+
+#[test]
+fn strict_tools_walks_all_schema_containers_and_ignores_property_names() {
+    let reply = chat_ok(
+        "walk-1",
+        json!({"role": "assistant", "content": "ok"}),
+        "stop",
+        json!({"prompt_tokens": 5, "completion_tokens": 2}),
+    );
+    let (url, seen) = mock(vec![(200, reply)]);
+    let client = backend_with_strict_unsupported(
+        url,
+        Some(KEY),
+        &[
+            "minLength",
+            "maxLength",
+            "minimum",
+            "minItems",
+            "format",
+            "pattern",
+            "exclusiveMaximum",
+        ],
+    );
+    let ds = deepseek_row();
+    let mut req = base_request(&ds.upstream);
+    req.tools = vec![ToolDefinition {
+        name: "container_walk".to_string(),
+        description: "Walk containers".to_string(),
+        parameters_json: json!({
+            "type": "object",
+            "maxLength": 500,
+            "properties": {
+                "allOf": {"type": "string", "maxLength": 10},
+                "not": {"type": "string", "format": "email"},
+                "maxLength": {"type": "integer", "minimum": 1},
+                "format": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 2}
+                },
+                "tuple_items": {
+                    "type": "array",
+                    "items": [
+                        {"type": "string", "maxLength": 4},
+                        {"type": "integer", "minimum": 0}
+                    ]
+                },
+                "prefix_list": {
+                    "type": "array",
+                    "prefixItems": [
+                        {"type": "string", "format": "uuid"}
+                    ]
+                },
+                "extra_map": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string", "pattern": "^k_"}
+                },
+                "either": {
+                    "anyOf": [
+                        {"type": "string", "minLength": 1},
+                        {"type": "null"}
+                    ]
+                },
+                "choice": {
+                    "oneOf": [
+                        {"type": "number", "exclusiveMaximum": 10},
+                        {"type": "boolean"}
+                    ]
+                }
+            },
+            "$defs": {
+                "Node": {"type": "string", "maxLength": 16},
+                "allOf": {"type": "string", "minLength": 3}
+            },
+            "definitions": {
+                "Legacy": {"type": "array", "minItems": 3}
+            },
+            "additionalProperties": false
+        })
+        .to_string(),
+    }];
+
+    let (_, outcome) = client.run_model(&req, &ds);
+    assert!(matches!(outcome, TransportOutcome::Completed { .. }));
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let params = &seen[0].body["tools"][0]["function"]["parameters"];
+
+    // Root normalized, additionalProperties: false untouched, no synthesized required.
+    assert_eq!(params["description"], "(at most 500 characters)");
+    assert!(params.get("maxLength").is_none());
+    assert_eq!(params["additionalProperties"], false);
+    assert!(params.get("required").is_none());
+
+    // User property names colliding with schema keywords are preserved as property names
+    // while their property schemas are normalized.
+    let props = &params["properties"];
+    assert_eq!(
+        props["allOf"],
+        json!({"type": "string", "description": "(at most 10 characters)"})
+    );
+    assert_eq!(
+        props["not"],
+        json!({"type": "string", "description": "(format: email)"})
+    );
+    assert_eq!(
+        props["maxLength"],
+        json!({"type": "integer", "description": "(at least 1)"})
+    );
+    assert_eq!(
+        props["format"]["items"],
+        json!({"type": "string", "description": "(at least 2 characters)"})
+    );
+    assert_eq!(
+        props["tuple_items"]["items"],
+        json!([
+            {"type": "string", "description": "(at most 4 characters)"},
+            {"type": "integer", "description": "(at least 0)"}
+        ])
+    );
+    assert_eq!(
+        props["prefix_list"]["prefixItems"],
+        json!([{"type": "string", "description": "(format: uuid)"}])
+    );
+    assert_eq!(
+        props["extra_map"]["additionalProperties"],
+        json!({"type": "string", "description": "(pattern: ^k_)"})
+    );
+    assert!(props["extra_map"].get("required").is_none());
+    assert_eq!(
+        props["either"]["anyOf"],
+        json!([
+            {"type": "string", "description": "(at least 1 character)"},
+            {"type": "null"}
+        ])
+    );
+    assert_eq!(
+        props["choice"]["oneOf"],
+        json!([
+            {"type": "number", "description": "(less than 10)"},
+            {"type": "boolean"}
+        ])
+    );
+    assert_eq!(
+        params["$defs"]["Node"],
+        json!({"type": "string", "description": "(at most 16 characters)"})
+    );
+    assert_eq!(
+        params["$defs"]["allOf"],
+        json!({"type": "string", "description": "(at least 3 characters)"})
+    );
+    assert_eq!(
+        params["definitions"]["Legacy"],
+        json!({"type": "array", "description": "(at least 3 items)"})
+    );
+}
+
+#[test]
+fn strict_tools_refuses_every_structural_keyword_before_sending() {
+    let (url, seen) = mock(vec![]);
+    let empty_client = backend_with_strict_unsupported(url.clone(), Some(KEY), &[]);
+    let listed_client = backend_with_strict_unsupported(
+        url,
+        Some(KEY),
+        &[
+            "allOf",
+            "not",
+            "if",
+            "then",
+            "else",
+            "dependentRequired",
+            "dependentSchemas",
+            "dependencies",
+        ],
+    );
+    let ds = deepseek_row();
+
+    let structural = [
+        ("allOf", json!([{"type": "object"}])),
+        ("not", json!({"type": "null"})),
+        ("if", json!({"properties": {"a": {"const": 1}}})),
+        ("then", json!({"required": ["b"]})),
+        ("else", json!({"required": ["c"]})),
+        ("dependentRequired", json!({"a": ["b"]})),
+        ("dependentSchemas", json!({"a": {"type": "object"}})),
+        ("dependencies", json!({"a": ["b"]})),
+    ];
+
+    for (kw, val) in &structural {
+        // Root structural keyword refused even when strict_unsupported is empty or lists it.
+        let mut root_schema = json!({"type": "object"});
+        root_schema
+            .as_object_mut()
+            .unwrap()
+            .insert((*kw).to_string(), val.clone());
+        for client in [&empty_client, &listed_client] {
+            let mut req = base_request(&ds.upstream);
+            req.tools = vec![ToolDefinition {
+                name: "bad_tool".to_string(),
+                description: "Bad".to_string(),
+                parameters_json: root_schema.to_string(),
+            }];
+            let (_, outcome) = client.run_model(&req, &ds);
+            let (kind, message, _) = failure_of(&outcome);
+            assert_eq!(kind, FailureKind::InvalidRequest, "{kw}: {message}");
+            assert!(message.contains("bad_tool"), "{kw}: {message}");
+            assert!(message.contains(kw), "{kw}: {message}");
+        }
+    }
+
+    // Nested structural keywords across every schema container also fail pre-send.
+    let nested_schemas = [
+        (
+            "allOf",
+            json!({"type": "object", "properties": {"p": {"allOf": [{"type": "string"}]}}}),
+        ),
+        (
+            "not",
+            json!({"type": "object", "properties": {"p": {"type": "array", "items": {"not": {"type": "null"}}}}}),
+        ),
+        (
+            "if",
+            json!({"type": "object", "properties": {"p": {"type": "array", "items": [{"if": {"type": "string"}}]}}}),
+        ),
+        (
+            "then",
+            json!({"type": "object", "properties": {"p": {"type": "array", "prefixItems": [{"then": {"type": "string"}}]}}}),
+        ),
+        (
+            "else",
+            json!({"type": "object", "additionalProperties": {"else": {"type": "string"}}}),
+        ),
+        (
+            "dependentRequired",
+            json!({"type": "object", "$defs": {"D": {"dependentRequired": {"a": ["b"]}}}}),
+        ),
+        (
+            "dependentSchemas",
+            json!({"type": "object", "definitions": {"D": {"dependentSchemas": {"a": {"type": "object"}}}}}),
+        ),
+        (
+            "dependencies",
+            json!({"type": "object", "anyOf": [{"dependencies": {"a": ["b"]}}]}),
+        ),
+        (
+            "allOf",
+            json!({"type": "object", "oneOf": [{"allOf": [{"type": "string"}]}]}),
+        ),
+    ];
+    for (kw, schema) in nested_schemas {
+        let mut req = base_request(&ds.upstream);
+        req.tools = vec![ToolDefinition {
+            name: "nested_bad".to_string(),
+            description: "Nested bad".to_string(),
+            parameters_json: schema.to_string(),
+        }];
+        let (_, outcome) = empty_client.run_model(&req, &ds);
+        let (kind, message, _) = failure_of(&outcome);
+        assert_eq!(kind, FailureKind::InvalidRequest, "{kw}: {message}");
+        assert!(message.contains("nested_bad"), "{kw}: {message}");
+        assert!(message.contains(kw), "{kw}: {message}");
+    }
+
+    // Non-object schema fails pre-send when strict_tools is true.
+    let mut non_obj_req = base_request(&ds.upstream);
+    non_obj_req.tools = vec![ToolDefinition {
+        name: "non_obj_tool".to_string(),
+        description: "Non object".to_string(),
+        parameters_json: "[]".to_string(),
+    }];
+    let (_, non_obj_outcome) = empty_client.run_model(&non_obj_req, &ds);
+    let (kind, message, _) = failure_of(&non_obj_outcome);
+    assert_eq!(kind, FailureKind::InvalidRequest);
+    assert!(message.contains("non_obj_tool"), "{message}");
+
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn non_strict_tools_leave_schema_and_structural_keywords_untouched() {
+    let reply = chat_ok(
+        "non-strict-1",
+        json!({"role": "assistant", "content": "ok"}),
+        "stop",
+        json!({"prompt_tokens": 5, "completion_tokens": 2}),
+    );
+    let (url, seen) = mock(vec![(200, reply)]);
+    let client = backend_with_strict_unsupported(
+        url,
+        Some(KEY),
+        &["minLength", "maxLength", "minItems", "format"],
+    );
+    let mut row = deepseek_row();
+    row.strict_tools = false;
+
+    let original_schema = json!({
+        "type": "object",
+        "allOf": [{"type": "object"}],
+        "not": {"type": "null"},
+        "if": {"properties": {"a": {"const": 1}}},
+        "then": {"required": ["b"]},
+        "else": {"required": ["c"]},
+        "dependentRequired": {"a": ["b"]},
+        "dependentSchemas": {"a": {"type": "object"}},
+        "dependencies": {"a": ["b"]},
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": "Name",
+                "minLength": 2,
+                "maxLength": 40,
+                "format": "uuid"
+            },
+            "items": {
+                "type": "array",
+                "minItems": 1
+            }
+        }
+    });
+
+    let mut req = base_request(&row.upstream);
+    req.tools = vec![ToolDefinition {
+        name: "passthrough".to_string(),
+        description: "Untouched".to_string(),
+        parameters_json: original_schema.to_string(),
+    }];
+    let (_, outcome) = client.run_model(&req, &row);
+    assert!(matches!(outcome, TransportOutcome::Completed { .. }));
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].body["tools"][0]["function"]["strict"], false);
+    assert_eq!(
+        seen[0].body["tools"][0]["function"]["parameters"],
+        original_schema
+    );
 }

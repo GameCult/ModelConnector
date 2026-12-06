@@ -54,7 +54,7 @@ pub struct OpenAiChatConfig {
     /// The name of the systemd credential that holds the bearer token, under
     /// `$CREDENTIALS_DIRECTORY`; `None` only for a loopback HTTP `base_url`.
     pub key_credential: Option<String>,
-    /// Schema keywords to strip-and-describe in strict tool mode (handled in Cut 4).
+    /// Schema keywords to strip-and-describe in strict tool mode.
     pub strict_unsupported: Vec<String>,
     /// The whole call, connect to the last byte of the response.
     pub deadline: Duration,
@@ -68,6 +68,7 @@ pub struct OpenAiChatBackend {
     agent: ureq::Agent,
     endpoint: String,
     keys: Option<Box<dyn TokenSource>>,
+    strict_unsupported: Vec<String>,
     max_response_bytes: u64,
 }
 
@@ -88,6 +89,7 @@ impl OpenAiChatBackend {
             agent: build_agent(config.deadline),
             endpoint,
             keys,
+            strict_unsupported: config.strict_unsupported,
             max_response_bytes: config.max_response_bytes as u64,
         }
     }
@@ -112,9 +114,12 @@ impl OpenAiChatBackend {
             Ok(key) => key,
             Err(failure) => return failure,
         };
-        let body = match render(request, &self.provider_id, row).and_then(|body| {
-            serde_json::to_vec(&body).map_err(|_| "the request could not be encoded".to_string())
-        }) {
+        let body = match render(request, &self.provider_id, row, &self.strict_unsupported).and_then(
+            |body| {
+                serde_json::to_vec(&body)
+                    .map_err(|_| "the request could not be encoded".to_string())
+            },
+        ) {
             Ok(body) => body,
             Err(message) => {
                 return failed(
@@ -186,7 +191,12 @@ impl OpenAiChatBackend {
 
 /// Lowers `request` into a Chat Completions JSON body, or explains why the
 /// request is refused before sending.
-fn render(request: &ProviderRequest, provider_id: &str, row: &ModelRow) -> Result<Value, String> {
+fn render(
+    request: &ProviderRequest,
+    provider_id: &str,
+    row: &ModelRow,
+    strict_unsupported: &[String],
+) -> Result<Value, String> {
     let effort = row.resolve_effort(request.reasoning_effort)?;
     if request.tool_choice == ToolChoice::Required
         && !row.allows_forced_tool_choice(ModelRow::thinking_active(effort))
@@ -216,8 +226,17 @@ fn render(request: &ProviderRequest, provider_id: &str, row: &ModelRow) -> Resul
     if !request.tools.is_empty() {
         let mut tools = Vec::with_capacity(request.tools.len());
         for tool in &request.tools {
-            let schema: Value = serde_json::from_str(&tool.parameters_json)
+            let mut schema: Value = serde_json::from_str(&tool.parameters_json)
                 .map_err(|_| format!("tool {} has parameters that are not JSON", tool.name))?;
+            if row.strict_tools {
+                if !schema.is_object() {
+                    return Err(format!(
+                        "tool {} has parameters that are not a JSON object",
+                        tool.name
+                    ));
+                }
+                normalize_strict_schema(&mut schema, &tool.name, strict_unsupported)?;
+            }
             tools.push(json!({
                 "type": "function",
                 "function": {
@@ -255,6 +274,139 @@ fn render(request: &ProviderRequest, provider_id: &str, row: &ModelRow) -> Resul
     }
 
     Ok(Value::Object(body))
+}
+
+const STRUCTURAL_KEYWORDS: &[&str] = &[
+    "allOf",
+    "not",
+    "if",
+    "then",
+    "else",
+    "dependentRequired",
+    "dependentSchemas",
+    "dependencies",
+];
+
+fn normalize_strict_schema(
+    schema: &mut Value,
+    tool_name: &str,
+    strict_unsupported: &[String],
+) -> Result<(), String> {
+    let Some(obj) = schema.as_object_mut() else {
+        return Ok(());
+    };
+
+    for &kw in STRUCTURAL_KEYWORDS {
+        if obj.contains_key(kw) {
+            return Err(format!(
+                "tool {tool_name} uses unsupported structural keyword {kw} in strict mode"
+            ));
+        }
+    }
+
+    let mut clauses = Vec::new();
+    for kw in strict_unsupported {
+        if let Some(value) = obj.remove(kw.as_str())
+            && let Some(clause) = describe_constraint(kw, &value)
+        {
+            clauses.push(clause);
+        }
+    }
+    if !clauses.is_empty() {
+        append_clauses(obj, &clauses);
+    }
+
+    for key in ["properties", "$defs", "definitions"] {
+        if let Some(Value::Object(map)) = obj.get_mut(key) {
+            for subschema in map.values_mut() {
+                normalize_strict_schema(subschema, tool_name, strict_unsupported)?;
+            }
+        }
+    }
+
+    if let Some(items) = obj.get_mut("items") {
+        match items {
+            Value::Array(arr) => {
+                for subschema in arr {
+                    normalize_strict_schema(subschema, tool_name, strict_unsupported)?;
+                }
+            }
+            other => normalize_strict_schema(other, tool_name, strict_unsupported)?,
+        }
+    }
+
+    if let Some(additional) = obj.get_mut("additionalProperties") {
+        normalize_strict_schema(additional, tool_name, strict_unsupported)?;
+    }
+
+    for key in ["prefixItems", "anyOf", "oneOf"] {
+        if let Some(Value::Array(arr)) = obj.get_mut(key) {
+            for subschema in arr {
+                normalize_strict_schema(subschema, tool_name, strict_unsupported)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn describe_constraint(keyword: &str, value: &Value) -> Option<String> {
+    let clause = match keyword {
+        "minLength" => match value.as_u64() {
+            Some(1) => "(at least 1 character)".to_string(),
+            Some(n) => format!("(at least {n} characters)"),
+            None => format!("({keyword}: {value})"),
+        },
+        "maxLength" => match value.as_u64() {
+            Some(1) => "(at most 1 character)".to_string(),
+            Some(n) => format!("(at most {n} characters)"),
+            None => format!("({keyword}: {value})"),
+        },
+        "minimum" if value.is_number() => format!("(at least {value})"),
+        "maximum" if value.is_number() => format!("(at most {value})"),
+        "exclusiveMinimum" if value.is_number() => format!("(greater than {value})"),
+        "exclusiveMaximum" if value.is_number() => format!("(less than {value})"),
+        "multipleOf" if value.is_number() => format!("(multiple of {value})"),
+        "minItems" => match value.as_u64() {
+            Some(1) => "(at least 1 item)".to_string(),
+            Some(n) => format!("(at least {n} items)"),
+            None => format!("({keyword}: {value})"),
+        },
+        "maxItems" => match value.as_u64() {
+            Some(1) => "(at most 1 item)".to_string(),
+            Some(n) => format!("(at most {n} items)"),
+            None => format!("({keyword}: {value})"),
+        },
+        "uniqueItems" => match value.as_bool() {
+            Some(true) => "(unique items)".to_string(),
+            Some(false) => return None,
+            None => format!("({keyword}: {value})"),
+        },
+        "pattern" => match value.as_str() {
+            Some(pattern) => format!("(pattern: {pattern})"),
+            None => format!("({keyword}: {value})"),
+        },
+        "format" => match value.as_str() {
+            Some(fmt) => format!("(format: {fmt})"),
+            None => format!("({keyword}: {value})"),
+        },
+        _ => format!("({keyword}: {value})"),
+    };
+    Some(clause)
+}
+
+fn append_clauses(obj: &mut Map<String, Value>, clauses: &[String]) {
+    let joined = clauses.join(" ");
+    let updated = match obj
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(existing) => format!("{existing} {joined}"),
+        None => joined,
+    };
+    obj.insert("description".to_string(), Value::String(updated));
 }
 
 #[derive(Default)]
