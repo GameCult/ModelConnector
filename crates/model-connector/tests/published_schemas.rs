@@ -65,14 +65,10 @@ fn a_published_schema_refuses_an_unknown_field() {
     let required = schema["required"].as_array().unwrap();
     assert!(required.contains(&serde_json::json!("max_output_tokens")));
 
-    let receipt: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(schemas_dir().join("transport_receipt.json")).unwrap())
-            .unwrap();
+    let receipt = serde_json::to_value(schema_for!(TransportReceipt)).unwrap();
     assert!(receipt["properties"].get("cost_micro_usd").is_some());
 
-    let readout: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(schemas_dir().join("usage_readout.json")).unwrap())
-            .unwrap();
+    let readout = serde_json::to_value(schema_for!(UsageReadout)).unwrap();
     assert!(readout["properties"].get("spend").is_some());
     assert!(readout["$defs"].get("CallerModelSpend").is_some());
 }
