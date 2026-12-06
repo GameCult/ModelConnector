@@ -212,6 +212,63 @@ mod tests {
         );
         assert_eq!(utc_month_string(0), "1970-01");
 
+        // All seven weekdays in order starting 1970-01-01 (Thu).
+        let expected_weekdays = [
+            Weekday::Thu,
+            Weekday::Fri,
+            Weekday::Sat,
+            Weekday::Sun,
+            Weekday::Mon,
+            Weekday::Tue,
+            Weekday::Wed,
+        ];
+        for (offset, expected) in expected_weekdays.into_iter().enumerate() {
+            assert_eq!(
+                utc_parts((offset as u64) * 86_400 * 1_000).weekday,
+                expected
+            );
+        }
+
+        // 400-year leap boundary (2000-02-29, Tuesday) and 100-year non-leap boundary (2100-01-01, Friday).
+        assert_eq!(
+            utc_parts(11_016 * 86_400 * 1_000),
+            UtcParts {
+                year: 2000,
+                month: 2,
+                day: 29,
+                weekday: Weekday::Tue,
+                hour: 0,
+            }
+        );
+        assert_eq!(
+            utc_parts(47_482 * 86_400 * 1_000),
+            UtcParts {
+                year: 2100,
+                month: 1,
+                day: 1,
+                weekday: Weekday::Fri,
+                hour: 0,
+            }
+        );
+
+        // Non-zero cache_write rate and tokens.
+        let cache_write_rates = TokenRates {
+            input: 0,
+            cache_read: 0,
+            cache_write: 3_000,
+            output: 0,
+        };
+        assert_eq!(
+            cache_write_rates.cost_micro_usd(&Usage {
+                input_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 500,
+                output_tokens: 0,
+                reasoning_tokens: None,
+            }),
+            2
+        );
+
         // 2024-02-29T23:59:59Z (leap day, Thursday)
         let leap_day_ms = (19_782 * 86_400 + 23 * 3_600 + 59 * 60 + 59) * 1_000;
         assert_eq!(

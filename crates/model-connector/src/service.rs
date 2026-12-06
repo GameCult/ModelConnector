@@ -3221,6 +3221,31 @@ mod tests {
         assert_eq!(rc2.provider, STAND_IN_PROVIDER);
         assert_eq!(rc2.cost_micro_usd, None);
 
+        // Priced model with Failed { usage: Some(...) } -> cost_micro_usd Some, does NOT increment calls_without_price.
+        let (c3_with_usage, inv3_with_usage) =
+            begin_model(&mut service, "priced", "failed-with-usage", tue_off_peak_ms);
+        let r3_with_usage = c3_with_usage.call().transported(
+            Vec::new(),
+            TransportOutcome::Failed {
+                kind: FailureKind::RateLimited,
+                message: "limited".to_string(),
+                usage: Some(usage.clone()),
+            },
+        );
+        let env3_with_usage = service
+            .complete(*c3_with_usage, r3_with_usage, FRAME)
+            .unwrap();
+        let TransportDisposition::Transported {
+            receipt: rc3_with_usage,
+            ..
+        } = decrypt_result(&env3_with_usage, &security(KEY), &inv3_with_usage)
+            .unwrap()
+            .disposition
+        else {
+            panic!("expected transported failure with usage");
+        };
+        assert_eq!(rc3_with_usage.cost_micro_usd, Some(1_338));
+
         // Priced model with Failed { usage: None } -> cost_micro_usd None, counts in calls_without_price.
         let (c3, inv3) = begin_model(&mut service, "priced", "failed-no-usage", tue_off_peak_ms);
         let r3 = c3.call().transported(
@@ -3281,8 +3306,8 @@ mod tests {
                 caller: CALLER.to_string(),
                 model: "priced".to_string(),
                 month: "2026-12".to_string(),
-                calls: 3,
-                cost_micro_usd: 2_676 + 1_338,
+                calls: 4,
+                cost_micro_usd: 2_676 + 1_338 + 1_338,
                 calls_without_price: 1,
             },
             CallerModelSpend {
@@ -3335,10 +3360,46 @@ mod tests {
                 0_u64,
             ),
             (
+                spend_key(CALLER, "priced", "2026-00"),
+                CALLER,
+                "priced",
+                "2026-00",
+                1,
+                0,
+                0,
+            ),
+            (
                 spend_key(CALLER, "priced", "2026-13"),
                 CALLER,
                 "priced",
                 "2026-13",
+                1,
+                0,
+                0,
+            ),
+            (
+                spend_key(CALLER, "priced", "2026/12"),
+                CALLER,
+                "priced",
+                "2026/12",
+                1,
+                0,
+                0,
+            ),
+            (
+                spend_key(CALLER, "priced", "202a-12"),
+                CALLER,
+                "priced",
+                "202a-12",
+                1,
+                0,
+                0,
+            ),
+            (
+                spend_key(CALLER, "priced", "2026-1a"),
+                CALLER,
+                "priced",
+                "2026-1a",
                 1,
                 0,
                 0,
@@ -3365,6 +3426,15 @@ mod tests {
                 spend_key("", "priced", "2026-12"),
                 "",
                 "priced",
+                "2026-12",
+                1,
+                0,
+                0,
+            ),
+            (
+                spend_key(CALLER, "", "2026-12"),
+                CALLER,
+                "",
                 "2026-12",
                 1,
                 0,
