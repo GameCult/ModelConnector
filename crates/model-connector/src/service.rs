@@ -3171,7 +3171,12 @@ mod tests {
         let tue_peak_ms = (20_795 * 86_400 + 2 * 3_600 + 30 * 60) * 1_000;
         let (c1, inv1) = begin_model(&mut service, "priced", "peak-1", tue_peak_ms);
         let r1 = c1.call().transported(
-            Vec::new(),
+            vec![TransportEvent {
+                sequence: 0,
+                payload: TransportEventPayload::TextDelta {
+                    text: "y".repeat(3_000),
+                },
+            }],
             TransportOutcome::Completed {
                 provider_response_id: Some("resp-1".to_string()),
                 stop_reason: StopReason::EndTurn,
@@ -3263,10 +3268,13 @@ mod tests {
                 .unwrap(),
             TransportAdmission::Reply(env1)
         );
-        let narrowed = service
-            .begin_unplanned(&raw_envelope(&inv1), tue_peak_ms, 512)
-            .unwrap();
-        assert!(matches!(narrowed, TransportAdmission::Reply(_)));
+        let TransportAdmission::Reply(narrowed) = service
+            .begin_unplanned(&raw_envelope(&inv1), tue_peak_ms, 2_000)
+            .unwrap()
+        else {
+            panic!("expected stand-in reply on narrowed frame");
+        };
+        assert_ne!(narrowed, env1);
 
         let expected = vec![
             CallerModelSpend {
