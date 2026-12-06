@@ -55,11 +55,7 @@ pub struct UsageReadout {
 }
 
 impl UsageReadout {
-    pub fn new(
-        at_unix_ms: u64,
-        spend: Vec<CallerModelSpend>,
-        plan: PlanQuotaSnapshot,
-    ) -> Self {
+    pub fn new(at_unix_ms: u64, spend: Vec<CallerModelSpend>, plan: PlanQuotaSnapshot) -> Self {
         Self {
             schema_id: USAGE_READOUT_SCHEMA_ID.to_string(),
             at_unix_ms,

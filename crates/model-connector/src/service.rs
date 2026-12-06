@@ -456,7 +456,10 @@ impl TransportService {
                 || !is_valid_yyyy_mm(&record.month)
                 || key != spend_key(&record.caller_runtime_id, &record.model, &record.month)
                 || record.calls == 0
-                || record.calls.checked_sub(record.calls_without_price).is_none()
+                || record
+                    .calls
+                    .checked_sub(record.calls_without_price)
+                    .is_none()
             {
                 return Err(ServiceError::InvalidReplayRecord);
             }
@@ -1508,13 +1511,8 @@ mod tests {
         let control = TestStore::new();
         seed(&control.path, &seeded_key(), |_| {});
         assert!(
-            TransportService::open(
-                &control.path,
-                routes(),
-                [caller(CALLER, KEY, 1)],
-                5_000
-            )
-            .is_ok()
+            TransportService::open(&control.path, routes(), [caller(CALLER, KEY, 1)], 5_000)
+                .is_ok()
         );
 
         type Edit = fn(&mut ReplayRecord);
@@ -1533,12 +1531,7 @@ mod tests {
             seed(&store.path, &key, edit);
             assert!(
                 matches!(
-                    TransportService::open(
-                        &store.path,
-                        routes(),
-                        [caller(CALLER, KEY, 1)],
-                        5_000
-                    ),
+                    TransportService::open(&store.path, routes(), [caller(CALLER, KEY, 1)], 5_000),
                     Err(ServiceError::InvalidReplayRecord)
                 ),
                 "{name}"
@@ -3120,11 +3113,9 @@ mod tests {
         let mut bad_price = price.clone();
         bad_price.bands[0].utc_hours = vec![24];
         assert!(matches!(
-            ProviderRoutes::with_prices([(
-                "priced".to_string(),
-                "p".to_string(),
-                Some(bad_price),
-            )]),
+            ProviderRoutes::with_prices([
+                ("priced".to_string(), "p".to_string(), Some(bad_price),)
+            ]),
             Err(ServiceError::InvalidAdmission)
         ));
         assert!(matches!(
@@ -3167,8 +3158,9 @@ mod tests {
             let mut req = invocation_for(CALLER, id).request;
             req.model = model.to_string();
             let inv = TransportInvocation::new(CALLER, now + 1_000, [7; 32], req).unwrap();
-            let TransportAdmission::Execute(claim) =
-                svc.begin_unplanned(&raw_envelope(&inv), now, FRAME).unwrap()
+            let TransportAdmission::Execute(claim) = svc
+                .begin_unplanned(&raw_envelope(&inv), now, FRAME)
+                .unwrap()
             else {
                 panic!("expected execution");
             };
@@ -3188,7 +3180,9 @@ mod tests {
         );
         let env1 = service.complete(*c1, r1, FRAME).unwrap();
         let TransportDisposition::Transported { receipt: rc1, .. } =
-            decrypt_result(&env1, &security(KEY), &inv1).unwrap().disposition
+            decrypt_result(&env1, &security(KEY), &inv1)
+                .unwrap()
+                .disposition
         else {
             panic!("expected transported");
         };
@@ -3213,7 +3207,9 @@ mod tests {
         );
         let env2 = service.complete(*c2, r2, 2_000).unwrap();
         let TransportDisposition::Transported { receipt: rc2, .. } =
-            decrypt_result(&env2, &security(KEY), &inv2).unwrap().disposition
+            decrypt_result(&env2, &security(KEY), &inv2)
+                .unwrap()
+                .disposition
         else {
             panic!("expected transported stand-in");
         };
@@ -3232,7 +3228,9 @@ mod tests {
         );
         let env3 = service.complete(*c3, r3, FRAME).unwrap();
         let TransportDisposition::Transported { receipt: rc3, .. } =
-            decrypt_result(&env3, &security(KEY), &inv3).unwrap().disposition
+            decrypt_result(&env3, &security(KEY), &inv3)
+                .unwrap()
+                .disposition
         else {
             panic!("expected transported failure");
         };
@@ -3250,7 +3248,9 @@ mod tests {
         );
         let env4 = service.complete(*c4, r4, FRAME).unwrap();
         let TransportDisposition::Transported { receipt: rc4, .. } =
-            decrypt_result(&env4, &security(KEY), &inv4).unwrap().disposition
+            decrypt_result(&env4, &security(KEY), &inv4)
+                .unwrap()
+                .disposition
         else {
             panic!("expected transported unpriced");
         };
@@ -3288,7 +3288,8 @@ mod tests {
         ];
         assert_eq!(service.spend_rows(), expected);
         assert_eq!(snapshot.snapshot(), expected);
-        let readout = readout_as(&service, CALLER, KEY, PlanQuotaSnapshot::default(), FRAME).unwrap();
+        let readout =
+            readout_as(&service, CALLER, KEY, PlanQuotaSnapshot::default(), FRAME).unwrap();
         assert_eq!(readout.spend, expected);
         drop(service);
 
@@ -3316,11 +3317,51 @@ mod tests {
 
         // Corrupted MonthlySpendRecord rows are refused at open.
         for bad_case in [
-            ("wrong-key".to_string(), CALLER, "priced", "2026-12", 1_u64, 0_u64, 0_u64),
-            (spend_key(CALLER, "priced", "2026-13"), CALLER, "priced", "2026-13", 1, 0, 0),
-            (spend_key(CALLER, "priced", "2026-12"), CALLER, "priced", "2026-12", 0, 0, 0),
-            (spend_key(CALLER, "priced", "2026-12"), CALLER, "priced", "2026-12", 1, 0, 2),
-            (spend_key("", "priced", "2026-12"), "", "priced", "2026-12", 1, 0, 0),
+            (
+                "wrong-key".to_string(),
+                CALLER,
+                "priced",
+                "2026-12",
+                1_u64,
+                0_u64,
+                0_u64,
+            ),
+            (
+                spend_key(CALLER, "priced", "2026-13"),
+                CALLER,
+                "priced",
+                "2026-13",
+                1,
+                0,
+                0,
+            ),
+            (
+                spend_key(CALLER, "priced", "2026-12"),
+                CALLER,
+                "priced",
+                "2026-12",
+                0,
+                0,
+                0,
+            ),
+            (
+                spend_key(CALLER, "priced", "2026-12"),
+                CALLER,
+                "priced",
+                "2026-12",
+                1,
+                0,
+                2,
+            ),
+            (
+                spend_key("", "priced", "2026-12"),
+                "",
+                "priced",
+                "2026-12",
+                1,
+                0,
+                0,
+            ),
         ] {
             let bad_store = TestStore::new();
             let mut cache = CultCache::new();

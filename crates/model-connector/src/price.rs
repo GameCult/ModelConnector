@@ -358,22 +358,37 @@ mod tests {
         // Validation failures.
         let mut bad = deepseek_price();
         bad.bands[0].weekdays.clear();
-        assert_eq!(bad.validate(), Err(ContractError::Invalid("price.band.weekdays")));
+        assert_eq!(
+            bad.validate(),
+            Err(ContractError::Invalid("price.band.weekdays"))
+        );
 
         let mut bad = deepseek_price();
         bad.bands[0].weekdays = vec![Weekday::Mon, Weekday::Mon];
-        assert_eq!(bad.validate(), Err(ContractError::Invalid("price.band.weekdays")));
+        assert_eq!(
+            bad.validate(),
+            Err(ContractError::Invalid("price.band.weekdays"))
+        );
 
         let mut bad = deepseek_price();
         bad.bands[0].utc_hours.clear();
-        assert_eq!(bad.validate(), Err(ContractError::Invalid("price.band.utc_hours")));
+        assert_eq!(
+            bad.validate(),
+            Err(ContractError::Invalid("price.band.utc_hours"))
+        );
 
         let mut bad = deepseek_price();
         bad.bands[0].utc_hours = vec![24];
-        assert_eq!(bad.validate(), Err(ContractError::Invalid("price.band.utc_hours")));
+        assert_eq!(
+            bad.validate(),
+            Err(ContractError::Invalid("price.band.utc_hours"))
+        );
 
         let mut bad = deepseek_price();
         bad.bands[0].utc_hours = vec![1, 1];
-        assert_eq!(bad.validate(), Err(ContractError::Invalid("price.band.utc_hours")));
+        assert_eq!(
+            bad.validate(),
+            Err(ContractError::Invalid("price.band.utc_hours"))
+        );
     }
 }
