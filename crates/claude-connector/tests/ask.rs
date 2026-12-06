@@ -612,6 +612,7 @@ fn t_c0_oauth_still_cli_a_tools_request_is_refused_and_no_child_starts() {
             forced_tool_choice: ForcedToolChoice::Never,
             output_schema: OutputSchemaSupport::Native,
             strict_tools: false,
+            price: None,
         }],
     )
     .unwrap();

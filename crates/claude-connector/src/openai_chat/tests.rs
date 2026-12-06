@@ -156,6 +156,7 @@ fn deepseek_row() -> ModelRow {
         forced_tool_choice: ForcedToolChoice::WithoutThinking,
         output_schema: OutputSchemaSupport::None,
         strict_tools: true,
+        price: None,
     }
 }
 
@@ -174,6 +175,7 @@ fn openai_row() -> ModelRow {
         forced_tool_choice: ForcedToolChoice::Never,
         output_schema: OutputSchemaSupport::Native,
         strict_tools: true,
+        price: None,
     }
 }
 

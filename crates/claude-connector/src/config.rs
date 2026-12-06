@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use model_connector::ReasoningEffort;
+use model_connector::{PriceRow, ReasoningEffort};
 use serde::{Deserialize, Serialize};
 
-/// One configured provider entry in the connector's v3 config document.
+/// One configured provider entry in the connector's v4 config document.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderEntry {
     /// Provider tag written on receipts and reasoning state items.
@@ -59,6 +59,7 @@ pub struct ModelRow {
     pub forced_tool_choice: ForcedToolChoice,
     pub output_schema: OutputSchemaSupport,
     pub strict_tools: bool,
+    pub price: Option<PriceRow>,
 }
 
 impl ModelRow {

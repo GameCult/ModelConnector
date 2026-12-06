@@ -24,7 +24,9 @@ use claude_connector::{
     MIN_SECRET_BYTES, ModelRow, OutputSchemaSupport, ProviderEntry, ProviderWire, check_ready,
     load_config, write_config,
 };
-use model_connector::{CallerConfig, LeaseScope, frame_bytes_for_payload};
+use model_connector::{
+    CallerConfig, LeaseScope, PriceBand, PriceRow, TokenRates, Weekday, frame_bytes_for_payload,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -213,7 +215,7 @@ const PROVIDER: [&str; 18] = [
     "--meter-model",
 ];
 
-const MODEL: [&str; 11] = [
+const MODEL: [&str; 15] = [
     "--model",
     "--provider",
     "--upstream",
@@ -225,6 +227,10 @@ const MODEL: [&str; 11] = [
     "--forced-tool-choice",
     "--output-schema",
     "--strict-tools",
+    "--price-input",
+    "--price-cache-read",
+    "--price-cache-write",
+    "--price-output",
 ];
 
 const LEASE_HOLDER: [&str; 4] = ["--caller-id", "--provider", "--unit", "--scope"];
@@ -401,6 +407,32 @@ impl Flags {
     }
 
     fn model_row(&self, provider_id: &str) -> Result<ModelRow, Failure> {
+        const PRICE_RATES: [&str; 4] = [
+            "--price-input",
+            "--price-cache-read",
+            "--price-cache-write",
+            "--price-output",
+        ];
+        let raw_bands = self.list("--price-band");
+        let has_price = PRICE_RATES
+            .iter()
+            .any(|flag| self.single.contains_key(flag))
+            || !raw_bands.is_empty();
+        let price = if has_price {
+            let base = TokenRates {
+                input: self.number("--price-input")?,
+                cache_read: self.number("--price-cache-read")?,
+                cache_write: self.number("--price-cache-write")?,
+                output: self.number("--price-output")?,
+            };
+            let bands = raw_bands
+                .iter()
+                .map(|raw| parse_price_band(raw))
+                .collect::<Result<Vec<_>, _>>()?;
+            Some(PriceRow { base, bands })
+        } else {
+            None
+        };
         Ok(ModelRow {
             id: self.text("--model")?,
             provider: provider_id.to_string(),
@@ -415,6 +447,7 @@ impl Flags {
             forced_tool_choice: self.forced_tool_choice()?,
             output_schema: self.output_schema()?,
             strict_tools: self.bool_flag("--strict-tools")?,
+            price,
         })
     }
 
@@ -451,6 +484,71 @@ impl Flags {
             max_output_tokens: self.number_or("--max-output-tokens", 32_768)?,
         })
     }
+}
+
+fn parse_weekday(raw: &str) -> Option<Weekday> {
+    if raw.eq_ignore_ascii_case("mon") {
+        Some(Weekday::Mon)
+    } else if raw.eq_ignore_ascii_case("tue") {
+        Some(Weekday::Tue)
+    } else if raw.eq_ignore_ascii_case("wed") {
+        Some(Weekday::Wed)
+    } else if raw.eq_ignore_ascii_case("thu") {
+        Some(Weekday::Thu)
+    } else if raw.eq_ignore_ascii_case("fri") {
+        Some(Weekday::Fri)
+    } else if raw.eq_ignore_ascii_case("sat") {
+        Some(Weekday::Sat)
+    } else if raw.eq_ignore_ascii_case("sun") {
+        Some(Weekday::Sun)
+    } else {
+        None
+    }
+}
+
+fn parse_price_band(raw: &str) -> Result<PriceBand, Failure> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    let [
+        days_raw,
+        hours_raw,
+        input_raw,
+        cache_read_raw,
+        cache_write_raw,
+        output_raw,
+    ] = parts.as_slice()
+    else {
+        return Err(Failure::Malformed("--price-band"));
+    };
+    let weekdays = days_raw
+        .split(',')
+        .map(|day| parse_weekday(day).ok_or(Failure::Malformed("--price-band")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let utc_hours = hours_raw
+        .split(',')
+        .map(|hour| {
+            hour.parse::<u8>()
+                .map_err(|_| Failure::Malformed("--price-band"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let rates = TokenRates {
+        input: input_raw
+            .parse::<u64>()
+            .map_err(|_| Failure::Malformed("--price-band"))?,
+        cache_read: cache_read_raw
+            .parse::<u64>()
+            .map_err(|_| Failure::Malformed("--price-band"))?,
+        cache_write: cache_write_raw
+            .parse::<u64>()
+            .map_err(|_| Failure::Malformed("--price-band"))?,
+        output: output_raw
+            .parse::<u64>()
+            .map_err(|_| Failure::Malformed("--price-band"))?,
+    };
+    Ok(PriceBand {
+        weekdays,
+        utc_hours,
+        rates,
+    })
 }
 
 fn sha256(hex: &str) -> Option<[u8; 32]> {
@@ -529,7 +627,12 @@ fn init(path: &str, args: &[&str]) -> Result<(), Failure> {
     let flags = Flags::parse(
         args,
         &[&INIT, &PROVIDER, &MODEL, &CALLER],
-        &["--allowed-model", "--lease-user", "--strict-unsupported"],
+        &[
+            "--allowed-model",
+            "--lease-user",
+            "--strict-unsupported",
+            "--price-band",
+        ],
     )?;
     let provider_id = flags.text("--provider")?;
     let provider = flags.provider_entry(&provider_id)?;
@@ -594,7 +697,7 @@ fn add_provider(path: &str, args: &[&str]) -> Result<(), Failure> {
 
 /// Appends one model row to an existing document.
 fn add_model(path: &str, args: &[&str]) -> Result<(), Failure> {
-    let flags = Flags::parse(args, &[&MODEL], &[])?;
+    let flags = Flags::parse(args, &[&MODEL], &["--price-band"])?;
     let provider_id = flags.text("--provider")?;
     let model = flags.model_row(&provider_id)?;
     let mut config = load_config(path.as_ref())?;

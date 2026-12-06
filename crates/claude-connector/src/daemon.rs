@@ -51,7 +51,7 @@ pub struct LeaseHolderConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
-#[cultcache(type = "gamecult.model_connector.connector_config.v3")]
+#[cultcache(type = "gamecult.model_connector.connector_config.v4")]
 pub struct ClaudeConnectorConfig {
     /// A loopback socket address.
     #[cultcache(key = 0)]
@@ -303,6 +303,11 @@ impl ClaudeConnectorConfig {
                 && !is_trimmed_nonempty(value)
             {
                 return Err(ConfigError::Invalid("unset_effort"));
+            }
+            if let Some(price) = &model.price
+                && price.validate().is_err()
+            {
+                return Err(ConfigError::Invalid("price"));
             }
         }
 
@@ -794,6 +799,7 @@ fn start_leases(
     config: &ClaudeConnectorConfig,
     socket: &Path,
     service: Arc<Mutex<TransportService>>,
+    spend: model_connector::SpendSnapshot,
     quota: Arc<crate::QuotaCell>,
 ) -> Result<(), ConfigError> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -825,6 +831,7 @@ fn start_leases(
                 holders,
                 limits,
                 service,
+                spend,
                 quota,
                 tokens,
                 Arc::new(SystemdUnits::system()),
@@ -847,15 +854,16 @@ pub fn serve_config(path: &Path) -> Result<(), ConfigError> {
     serve_config_with(path, |_| ())
 }
 
-/// Maps every configured model to its configured provider entry id.
+/// Maps every configured model to its configured provider entry id and optional price.
 #[cfg(any(unix, test))]
 fn routes_for(config: &ClaudeConnectorConfig) -> Result<ProviderRoutes, ConfigError> {
-    ProviderRoutes::new(
-        config
-            .models
-            .iter()
-            .map(|model| (model.id.clone(), model.provider.clone())),
-    )
+    ProviderRoutes::with_prices(config.models.iter().map(|model| {
+        (
+            model.id.clone(),
+            model.provider.clone(),
+            model.price.clone(),
+        )
+    }))
     .map_err(|error| ConfigError::from(ServeError::Service(error)))
 }
 
@@ -885,15 +893,16 @@ fn serve_bound_with(
     )?);
     let listener = TcpListener::bind(listen).map_err(|_| ConfigError::Listen)?;
     bound(listener.local_addr().map_err(|_| ConfigError::Listen)?);
-    let service = Arc::new(Mutex::new(
-        TransportService::open(
-            &config.replay_store,
-            routes,
-            admissions,
-            config.max_expiry_skew_ms,
-        )
-        .map_err(|error| ConfigError::from(ServeError::Service(error)))?,
-    ));
+    let opened = TransportService::open(
+        &config.replay_store,
+        routes,
+        admissions,
+        config.max_expiry_skew_ms,
+    )
+    .map_err(|error| ConfigError::from(ServeError::Service(error)))?;
+    #[cfg(target_os = "linux")]
+    let spend = opened.spend_snapshot();
+    let service = Arc::new(Mutex::new(opened));
     // The meter is running before the first lease can ask, so that lease can
     // wait for its first read. When no ClaudeCodeCli entry is configured, no
     // meter runs and the cell stays empty.
@@ -907,7 +916,7 @@ fn serve_bound_with(
     started(&quota);
     #[cfg(target_os = "linux")]
     if let Some(socket) = &config.lease_socket {
-        start_leases(&config, socket, service.clone(), quota.clone())?;
+        start_leases(&config, socket, service.clone(), spend, quota.clone())?;
     }
     serve_service(listener, config.serve_limits(), service, router)?;
     Ok(())
@@ -937,6 +946,7 @@ mod tests {
             forced_tool_choice: ForcedToolChoice::Never,
             output_schema: OutputSchemaSupport::Native,
             strict_tools: false,
+            price: None,
         }
     }
 
@@ -1937,6 +1947,27 @@ mod tests {
             max_payload_bytes: MIN_PAYLOAD_BYTES,
             max_output_tokens: 4_096,
         };
+        let haiku_price = model_connector::PriceRow {
+            base: model_connector::TokenRates {
+                input: 1_000_000,
+                cache_read: 100_000,
+                cache_write: 1_250_000,
+                output: 5_000_000,
+            },
+            bands: vec![model_connector::PriceBand {
+                weekdays: vec![model_connector::Weekday::Mon],
+                utc_hours: vec![1, 2],
+                rates: model_connector::TokenRates {
+                    input: 500_000,
+                    cache_read: 50_000,
+                    cache_write: 625_000,
+                    output: 2_500_000,
+                },
+            }],
+        };
+        let mut priced_haiku = test_model("claude-haiku-5-5", "anthropic-primary");
+        priced_haiku.price = Some(haiku_price.clone());
+
         let config = ClaudeConnectorConfig {
             listen: "127.0.0.1:0".to_string(),
             replay_store: PathBuf::from("/tmp/replay.cc"),
@@ -1965,7 +1996,7 @@ mod tests {
                 },
             ],
             models: vec![
-                test_model("claude-haiku-5-5", "anthropic-primary"),
+                priced_haiku,
                 test_model("claude-sonnet-5-5", "anthropic-primary"),
                 test_model("custom-model", "local-stub"),
             ],
@@ -1983,12 +2014,297 @@ mod tests {
             routes.provider_for("claude-haiku-5-5"),
             Some("anthropic-primary")
         );
+        assert_eq!(routes.price_for("claude-haiku-5-5"), Some(&haiku_price));
         assert_eq!(
             routes.provider_for("claude-sonnet-5-5"),
             Some("anthropic-primary")
         );
+        assert_eq!(routes.price_for("claude-sonnet-5-5"), None);
         assert_eq!(routes.provider_for("custom-model"), Some("local-stub"));
+        assert_eq!(routes.price_for("custom-model"), None);
         assert_eq!(routes.provider_for("unlisted-model"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn priced_serve_records_receipt_cost_and_publishes_communal_spend_on_tcp_and_lease_socket() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixStream;
+
+        let _env_guard = CREDENTIALS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let dir = std::env::temp_dir().join(format!(
+            "claude-connector-priced-serve-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = |name: &str| dir.join(name);
+        for sub in ["work", "home", "prompts", "credentials"] {
+            std::fs::create_dir_all(at(sub)).unwrap();
+        }
+        std::fs::set_permissions(at("prompts"), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let script = "#!/bin/sh\ncat > /dev/null\n";
+        std::fs::write(at("claude"), script).unwrap();
+        std::fs::set_permissions(at("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let secret_a = "a".repeat(48);
+        let secret_b = "b".repeat(48);
+        std::fs::write(at("caller-a.key"), &secret_a).unwrap();
+        std::fs::write(at("caller-b.key"), &secret_b).unwrap();
+        std::fs::write(at("credentials/cli-token"), "sk-ant-oat01-fake-token").unwrap();
+        std::fs::write(at("credentials/cli-handle-secret"), "s".repeat(48)).unwrap();
+        std::fs::write(at("credentials/msg-key"), "sk-msg-priced-key").unwrap();
+
+        let reply = |id: &str, input_tokens: u64, output_tokens: u64| {
+            serde_json::json!({
+                "id": id,
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens
+                }
+            })
+        };
+        let (msg_url, seen_http) = spawn_http_mock(vec![
+            reply("m1", 1_000_000, 1_000_000),
+            reply("m2", 500_000, 500_000),
+            reply("m3", 100_000, 50_000),
+        ]);
+
+        // Extreme rates ($500,000 per million tokens) prove pricing is visibility-only and never gates.
+        let extreme_price = model_connector::PriceRow {
+            base: model_connector::TokenRates {
+                input: 500_000_000_000,
+                cache_read: 0,
+                cache_write: 0,
+                output: 500_000_000_000,
+            },
+            bands: Vec::new(),
+        };
+        let mut priced_model = test_model("m-priced", "msg-entry");
+        priced_model.price = Some(extreme_price);
+        let unpriced_model = test_model("m-unpriced", "msg-entry");
+
+        let lease_sock = at("lease.sock");
+        let config = ClaudeConnectorConfig {
+            listen: "127.0.0.1:0".to_string(),
+            replay_store: at("replay.cc"),
+            max_frame_bytes: 2 << 20,
+            max_connections: 8,
+            socket_timeout_ms: 10_000,
+            max_expiry_skew_ms: 300_000,
+            providers: vec![
+                ProviderEntry {
+                    id: "cli-main".to_string(),
+                    credential: Some("cli-token".to_string()),
+                    wire: ProviderWire::ClaudeCodeCli {
+                        binary: at("claude"),
+                        binary_sha256: sha2::Sha256::digest(script.as_bytes()).into(),
+                        work_dir: at("work"),
+                        config_dir: at("home"),
+                        prompt_dir: at("prompts"),
+                        handle_secret_credential: "cli-handle-secret".to_string(),
+                        instance: "priced-inst".to_string(),
+                        deadline_ms: 600_000,
+                        max_line_bytes: 4 << 20,
+                        max_total_bytes: 64 << 20,
+                        stderr_tail_bytes: 8192,
+                        meter_model: Some("m-priced".to_string()),
+                    },
+                },
+                ProviderEntry {
+                    id: "msg-entry".to_string(),
+                    credential: Some("msg-key".to_string()),
+                    wire: ProviderWire::AnthropicMessages {
+                        base_url: msg_url,
+                        deadline_ms: 60_000,
+                        max_response_bytes: 16 << 20,
+                    },
+                },
+            ],
+            models: vec![priced_model, unpriced_model],
+            callers: vec![
+                CallerConfig {
+                    caller_runtime_id: "caller-a".to_string(),
+                    connection_key_file: at("caller-a.key"),
+                    connection_key_epoch: 1,
+                    allowed_models: vec!["m-priced".to_string()],
+                    max_concurrent_requests: 4,
+                    max_payload_bytes: 1 << 20,
+                    max_output_tokens: 32_768,
+                },
+                CallerConfig {
+                    caller_runtime_id: "caller-b".to_string(),
+                    connection_key_file: at("caller-b.key"),
+                    connection_key_epoch: 1,
+                    allowed_models: vec!["m-unpriced".to_string()],
+                    max_concurrent_requests: 4,
+                    max_payload_bytes: 1 << 20,
+                    max_output_tokens: 32_768,
+                },
+            ],
+            lease_socket: Some(lease_sock.clone()),
+            lease_holders: vec![LeaseHolderConfig {
+                unix_user: "root".to_string(),
+                caller_id: "caller-a".to_string(),
+                provider: "cli-main".to_string(),
+                unit: "agent@alice.service".to_string(),
+                scope: LeaseScope::PerCaller,
+            }],
+            lease_max_ms: 3_600_000,
+        };
+        let cfg_path = at("connector.cc");
+        write_config(&cfg_path, &config).unwrap();
+        // SAFETY: guarded by CREDENTIALS_ENV_LOCK across all in-process tests touching CREDENTIALS_DIRECTORY.
+        unsafe { std::env::set_var("CREDENTIALS_DIRECTORY", at("credentials")) };
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let cfg_thread = cfg_path.clone();
+        std::thread::spawn(move || {
+            let _ = serve_bound_with(
+                &cfg_thread,
+                |addr| {
+                    let _ = addr_tx.send(addr);
+                },
+                |_| (),
+            );
+        });
+        let endpoint = addr_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !lease_sock.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "lease socket never bound"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let client_a = model_connector::ConnectorClient::new(
+            endpoint,
+            &secret_a,
+            2 << 20,
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+        let client_b = model_connector::ConnectorClient::new(
+            endpoint,
+            &secret_b,
+            2 << 20,
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+        let user_msg = vec![model_connector::InputItem::UserText {
+            text: "hi".to_string(),
+        }];
+
+        // Call 1: priced request records 1_000_000_000_000 micro-USD on receipt.
+        let r1 = invoke(
+            &client_a,
+            "caller-a",
+            "req-priced-1",
+            "m-priced",
+            user_msg.clone(),
+        );
+        let model_connector::TransportDisposition::Transported { receipt: rec1, .. } =
+            &r1.disposition
+        else {
+            panic!("expected transported r1: {r1:?}");
+        };
+        assert_eq!(rec1.cost_micro_usd, Some(1_000_000_000_000));
+
+        // Replay of req-priced-1 must not hit the backend or double-count monthly spend.
+        let r1_replay = invoke(
+            &client_a,
+            "caller-a",
+            "req-priced-1",
+            "m-priced",
+            user_msg.clone(),
+        );
+        assert_eq!(r1_replay, r1);
+
+        // Call 2: even at $1,000,000 accumulated spend, a second priced call proceeds without gating.
+        let r2 = invoke(
+            &client_a,
+            "caller-a",
+            "req-priced-2",
+            "m-priced",
+            user_msg.clone(),
+        );
+        let model_connector::TransportDisposition::Transported { receipt: rec2, .. } =
+            &r2.disposition
+        else {
+            panic!("expected transported r2: {r2:?}");
+        };
+        assert_eq!(rec2.cost_micro_usd, Some(500_000_000_000));
+
+        // Call 3: unpriced model call for caller-b leaves receipt cost None and increments calls_without_price.
+        let r3 = invoke(
+            &client_b,
+            "caller-b",
+            "req-unpriced-1",
+            "m-unpriced",
+            user_msg,
+        );
+        let model_connector::TransportDisposition::Transported { receipt: rec3, .. } =
+            &r3.disposition
+        else {
+            panic!("expected transported r3: {r3:?}");
+        };
+        assert_eq!(rec3.cost_micro_usd, None);
+        assert_eq!(seen_http.lock().unwrap().len(), 3);
+
+        // Both callers see identical communal monthly spend rows over TCP usage_readout.
+        let tcp_a = client_a.usage_readout("caller-a").unwrap();
+        let tcp_b = client_b.usage_readout("caller-b").unwrap();
+        assert_eq!(tcp_a.spend, tcp_b.spend);
+        assert_eq!(tcp_a.spend.len(), 2);
+        let row_a = tcp_a
+            .spend
+            .iter()
+            .find(|r| r.caller == "caller-a")
+            .expect("caller-a spend row");
+        assert_eq!(row_a.model, "m-priced");
+        assert_eq!(row_a.calls, 2);
+        assert_eq!(row_a.cost_micro_usd, 1_500_000_000_000);
+        assert_eq!(row_a.calls_without_price, 0);
+
+        let row_b = tcp_a
+            .spend
+            .iter()
+            .find(|r| r.caller == "caller-b")
+            .expect("caller-b spend row");
+        assert_eq!(row_b.model, "m-unpriced");
+        assert_eq!(row_b.calls, 1);
+        assert_eq!(row_b.cost_micro_usd, 0);
+        assert_eq!(row_b.calls_without_price, 1);
+
+        // Unix lease socket ClaudeUsageReadout matches TCP usage_readout.spend.
+        let mut lease_stream = UnixStream::connect(&lease_sock).unwrap();
+        lease_stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        lease_stream
+            .write_all(&crate::lease::encode_frame(
+                &crate::lease::LeaseMessage::ClaudeUsageReadoutRequest(
+                    crate::lease::LeaseUsageReadoutRequest {},
+                ),
+            ))
+            .unwrap();
+        let mut raw = Vec::new();
+        lease_stream.read_to_end(&mut raw).unwrap();
+        let Some(crate::lease::LeaseMessage::ClaudeUsageReadout(lease_readout)) =
+            crate::lease::decode_frame(&raw)
+        else {
+            panic!("expected ClaudeUsageReadout on lease socket");
+        };
+        assert_eq!(lease_readout.spend, tcp_a.spend);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

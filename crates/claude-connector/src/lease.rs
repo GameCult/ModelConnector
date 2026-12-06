@@ -30,7 +30,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use model_connector::{
-    LeaseAdmission, LeaseGrant, LeaseRefusal, LeaseScope, PlanQuota, TransportService, UsageReadout,
+    LeaseAdmission, LeaseGrant, LeaseRefusal, LeaseScope, PlanQuota, SpendSnapshot,
+    TransportService, UsageReadout,
 };
 use serde::{Deserialize, Serialize};
 
@@ -379,6 +380,7 @@ struct Lender {
     holders: Vec<LeaseHolder>,
     limits: LeaseLimits,
     service: Arc<Mutex<TransportService>>,
+    spend: SpendSnapshot,
     quota: Arc<QuotaCell>,
     tokens: Arc<dyn TokenSource>,
     units: Arc<dyn PeerUnits>,
@@ -406,6 +408,7 @@ pub fn serve_leases(
     holders: Vec<LeaseHolder>,
     limits: LeaseLimits,
     service: Arc<Mutex<TransportService>>,
+    spend: SpendSnapshot,
     quota: Arc<QuotaCell>,
     tokens: Arc<dyn TokenSource>,
     units: Arc<dyn PeerUnits>,
@@ -414,6 +417,7 @@ pub fn serve_leases(
         holders,
         limits,
         service,
+        spend,
         quota,
         tokens,
         units,
@@ -461,7 +465,7 @@ impl Lender {
                         "too many usage readouts at once",
                     );
                 };
-                stream.write_all(&encode_frame(&readout(&self.quota, unix_ms())))
+                stream.write_all(&encode_frame(&readout(&self.quota, &self.spend, unix_ms())))
             }
             _ => Err(io::Error::from(io::ErrorKind::InvalidData)),
         }
@@ -646,10 +650,15 @@ impl Lender {
     }
 }
 
-/// The plan's windows as the cell holds them at `now_ms`. It takes the cell by
-/// reference so it cannot note a request, and never waits for a first read.
-fn readout(quota: &QuotaCell, now_ms: u64) -> LeaseMessage {
-    LeaseMessage::ClaudeUsageReadout(UsageReadout::new(now_ms, Vec::new(), quota.snapshot()))
+/// The plan's windows and committed monthly spend rows as they stand at `now_ms`.
+/// Takes both by reference so it cannot note a request, wait for a first read,
+/// or acquire the service mutex.
+fn readout(quota: &QuotaCell, spend: &SpendSnapshot, now_ms: u64) -> LeaseMessage {
+    LeaseMessage::ClaudeUsageReadout(UsageReadout::new(
+        now_ms,
+        spend.snapshot(),
+        quota.snapshot(),
+    ))
 }
 
 /// The longest a lease waits for the meter's first read of the week. A call
@@ -690,28 +699,38 @@ mod tests {
         dir: &std::path::Path,
         max_connections: usize,
     ) -> (Arc<Mutex<TransportService>>, Lender) {
-        let service = Arc::new(Mutex::new(
-            TransportService::open(
-                &dir.join("replay.cc"),
-                model_connector::ProviderRoutes::new([(
-                    "model".to_string(),
-                    "claude-code".to_string(),
-                )])
-                .unwrap(),
-                [model_connector::CallerAdmission::new(
-                    "lease-test-caller",
-                    "lease-test-connection-key",
-                    1,
-                    ["model".to_string()],
-                    1,
-                    65_536,
-                    32_768,
-                )
-                .unwrap()],
-                300_000,
-            )
+        let price = model_connector::PriceRow {
+            base: model_connector::TokenRates {
+                input: 1_000_000,
+                cache_read: 0,
+                cache_write: 0,
+                output: 2_000_000,
+            },
+            bands: Vec::new(),
+        };
+        let opened = TransportService::open(
+            &dir.join("replay.cc"),
+            model_connector::ProviderRoutes::with_prices([(
+                "model".to_string(),
+                "claude-code".to_string(),
+                Some(price),
+            )])
             .unwrap(),
-        ));
+            [model_connector::CallerAdmission::new(
+                "lease-test-caller",
+                "lease-test-connection-key",
+                1,
+                ["model".to_string()],
+                1,
+                65_536,
+                32_768,
+            )
+            .unwrap()],
+            300_000,
+        )
+        .unwrap();
+        let spend = opened.spend_snapshot();
+        let service = Arc::new(Mutex::new(opened));
         let lender = Lender {
             holders: Vec::new(),
             limits: LeaseLimits {
@@ -720,6 +739,7 @@ mod tests {
                 max_connections,
             },
             service: service.clone(),
+            spend,
             quota: quota.clone(),
             tokens: Arc::new(NoTokens),
             units: Arc::new(NoUnits),
@@ -733,13 +753,18 @@ mod tests {
     fn serve(lender: Lender, dir: &std::path::Path) -> std::path::PathBuf {
         let socket = dir.join("lease.sock");
         let listener = UnixListener::bind(&socket).unwrap();
-        let (service, quota) = (lender.service.clone(), lender.quota.clone());
+        let (service, spend, quota) = (
+            lender.service.clone(),
+            lender.spend.clone(),
+            lender.quota.clone(),
+        );
         thread::spawn(move || {
             let _ = serve_leases(
                 &listener,
                 lender.holders,
                 lender.limits,
                 service,
+                spend,
                 quota,
                 lender.tokens,
                 lender.units,
@@ -772,10 +797,60 @@ mod tests {
     #[test]
     fn a_socket_readout_never_asks_the_meter_waits_for_a_week_or_takes_the_service_lock() {
         let dir = scratch("readout-arm");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let quota = Arc::new(QuotaCell::new());
         quota.attach_meter();
         let (service, lender) = lender(&quota, &dir, 8);
         let socket = serve(lender, &dir);
+
+        // Commit one priced model call before taking the lock so the readout
+        // proves live SpendSnapshot rows are served without service.lock().
+        {
+            let now = unix_ms();
+            let req = model_connector::ProviderRequest::new(
+                "lease-readout-req-1",
+                "conv-lease",
+                "model",
+                "Be brief.",
+                100,
+            );
+            let hash = model_connector::provider_request_sha256(&req).unwrap();
+            let inv = model_connector::TransportInvocation::new(
+                "lease-test-caller",
+                now + 60_000,
+                hash,
+                req,
+            )
+            .unwrap();
+            let key =
+                model_connector::TransportKey::from_connection_secret("lease-test-connection-key")
+                    .unwrap();
+            let env = model_connector::encrypt_invocation(&inv, &key).unwrap();
+            let mut locked = service.lock().unwrap();
+            let model_connector::TransportAdmission::Execute(claim) =
+                locked.begin(&env, now, None, 65_536).unwrap()
+            else {
+                panic!("expected execute claim");
+            };
+            let result = claim.call().transported(
+                Vec::new(),
+                model_connector::TransportOutcome::Succeeded {
+                    text: "ok".to_string(),
+                    tool_calls: Vec::new(),
+                    stop_reason: model_connector::StopReason::EndTurn,
+                    usage: Some(model_connector::Usage {
+                        input_tokens: 1_000_000,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                        output_tokens: 500_000,
+                        reasoning_tokens: 0,
+                    }),
+                },
+            );
+            locked.complete(*claim, result, 65_536).unwrap();
+        }
+
         // Held throughout: a readout that takes it hangs past the read timeout.
         let guard = service.lock().unwrap();
         for _ in 0..20 {
@@ -786,6 +861,12 @@ mod tests {
             };
             assert!(started.elapsed() < Duration::from_secs(1));
             assert!(answer.plan_quota.is_empty());
+            assert_eq!(answer.spend.len(), 1);
+            assert_eq!(answer.spend[0].caller, "lease-test-caller");
+            assert_eq!(answer.spend[0].model, "model");
+            assert_eq!(answer.spend[0].calls, 1);
+            assert_eq!(answer.spend[0].cost_micro_usd, 2_000_000);
+            assert_eq!(answer.spend[0].calls_without_price, 0);
         }
         drop(guard);
         assert_eq!(quota.asks_so_far(), 0);
@@ -860,21 +941,24 @@ mod tests {
     fn a_readout_of_an_empty_metered_cell_does_not_wait() {
         let quota = QuotaCell::new();
         quota.attach_meter();
+        let spend = SpendSnapshot::default();
         let started = Instant::now();
-        let LeaseMessage::ClaudeUsageReadout(answer) = readout(&quota, 77) else {
+        let LeaseMessage::ClaudeUsageReadout(answer) = readout(&quota, &spend, 77) else {
             panic!("a readout answers with a readout");
         };
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(answer.plan_quota.is_empty());
+        assert!(answer.spend.is_empty());
         assert_eq!(answer.at_unix_ms, 77);
     }
 
     #[test]
     fn a_readout_is_no_sign_of_life() {
         let quota = Arc::new(QuotaCell::new());
+        let spend = SpendSnapshot::default();
         let within = Duration::from_secs(15 * 60);
         let now = unix_ms();
-        let _ = readout(&quota, now);
+        let _ = readout(&quota, &spend, now);
         assert!(!quota.wanted_at(now, within));
         let _asking = quota.asking();
         assert!(quota.wanted_at(now, within));

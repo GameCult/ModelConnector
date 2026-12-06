@@ -29,6 +29,7 @@ fn default_row(model: &str) -> ModelRow {
         forced_tool_choice: ForcedToolChoice::Always,
         output_schema: OutputSchemaSupport::Native,
         strict_tools: false,
+        price: None,
     }
 }
 

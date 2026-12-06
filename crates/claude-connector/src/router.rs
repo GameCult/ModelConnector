@@ -262,6 +262,7 @@ mod tests {
             forced_tool_choice: ForcedToolChoice::Never,
             output_schema: OutputSchemaSupport::Native,
             strict_tools: false,
+            price: None,
         }
     }
 

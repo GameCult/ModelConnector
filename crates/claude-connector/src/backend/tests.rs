@@ -342,6 +342,7 @@ fn default_row(id: &str) -> ModelRow {
         forced_tool_choice: ForcedToolChoice::Never,
         output_schema: OutputSchemaSupport::Native,
         strict_tools: false,
+        price: None,
     }
 }
 
@@ -675,6 +676,7 @@ fn cli_parameterized_id_efforts_output_schema_and_meter_model() {
         forced_tool_choice: ForcedToolChoice::Never,
         output_schema: OutputSchemaSupport::None,
         strict_tools: false,
+        price: None,
     };
 
     let backend = ClaudeCodeBackend::with_ports(

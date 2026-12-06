@@ -11,7 +11,10 @@ use claude_connector::{
     OutputSchemaSupport, ProviderEntry, ProviderWire, load_config, write_config,
 };
 use cultcache_rs::{CultCache, DatabaseEntry, SingleFileMessagePackBackingStore};
-use model_connector::{CallerConfig, LeaseScope, MAX_IDENTITY_BYTES, ReasoningEffort};
+use model_connector::{
+    CallerConfig, LeaseScope, MAX_IDENTITY_BYTES, PriceBand, PriceRow, ReasoningEffort, TokenRates,
+    Weekday,
+};
 
 const OPUS: &str = "claude-opus-5-1";
 const HAIKU: &str = "claude-haiku-5-5";
@@ -90,6 +93,7 @@ fn model_row(id: &str, provider: &str) -> ModelRow {
         forced_tool_choice: ForcedToolChoice::Never,
         output_schema: OutputSchemaSupport::Native,
         strict_tools: false,
+        price: None,
     }
 }
 
@@ -182,6 +186,64 @@ fn a_dollar_era_config_is_refused_at_load() {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
+#[cultcache(type = "gamecult.model_connector.connector_config.v3")]
+struct V3Config {
+    #[cultcache(key = 0)]
+    listen: String,
+}
+
+#[test]
+fn v3_config_is_refused_at_load() {
+    let scratch = Scratch::new();
+    let v3_path = scratch.path("v3.cc");
+    {
+        let mut cache = CultCache::new();
+        cache.register_entry_type::<V3Config>().unwrap();
+        cache
+            .add_generic_backing_store(SingleFileMessagePackBackingStore::new(&v3_path))
+            .unwrap();
+        cache
+            .put(
+                "runtime".to_string(),
+                &V3Config {
+                    listen: "127.0.0.1:7443".to_string(),
+                },
+            )
+            .unwrap();
+    }
+    assert!(matches!(load_config(&v3_path), Err(ConfigError::Store)));
+
+    let v4_path = scratch.path("v4.cc");
+    let mut config = valid();
+    config.models[0].price = Some(PriceRow {
+        base: TokenRates {
+            input: 270_000,
+            cache_read: 27_000,
+            cache_write: 0,
+            output: 1_100_000,
+        },
+        bands: vec![PriceBand {
+            weekdays: vec![
+                Weekday::Mon,
+                Weekday::Tue,
+                Weekday::Wed,
+                Weekday::Thu,
+                Weekday::Fri,
+            ],
+            utc_hours: vec![1, 2, 3, 6, 7, 8, 9],
+            rates: TokenRates {
+                input: 540_000,
+                cache_read: 54_000,
+                cache_write: 0,
+                output: 2_200_000,
+            },
+        }],
+    });
+    write_config(&v4_path, &config).unwrap();
+    assert_eq!(load_config(&v4_path).unwrap(), config);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
 #[cultcache(type = "gamecult.model_connector.claude_connector_config.v2")]
 struct V2Config {
     #[cultcache(key = 0)]
@@ -208,6 +270,64 @@ fn v2_config_is_refused_at_load() {
             .unwrap();
     }
     assert!(matches!(load_config(&path), Err(ConfigError::Store)));
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
+#[cultcache(type = "gamecult.model_connector.connector_config.v3")]
+struct V3Config {
+    #[cultcache(key = 0)]
+    listen: String,
+}
+
+#[test]
+fn v3_config_is_refused_at_load() {
+    let scratch = Scratch::new();
+    let v3_path = scratch.path("v3.cc");
+    {
+        let mut cache = CultCache::new();
+        cache.register_entry_type::<V3Config>().unwrap();
+        cache
+            .add_generic_backing_store(SingleFileMessagePackBackingStore::new(&v3_path))
+            .unwrap();
+        cache
+            .put(
+                "runtime".to_string(),
+                &V3Config {
+                    listen: "127.0.0.1:7443".to_string(),
+                },
+            )
+            .unwrap();
+    }
+    assert!(matches!(load_config(&v3_path), Err(ConfigError::Store)));
+
+    let v4_path = scratch.path("v4.cc");
+    let mut config = valid();
+    config.models[0].price = Some(PriceRow {
+        base: TokenRates {
+            input: 270_000,
+            cache_read: 27_000,
+            cache_write: 0,
+            output: 1_100_000,
+        },
+        bands: vec![PriceBand {
+            weekdays: vec![
+                Weekday::Mon,
+                Weekday::Tue,
+                Weekday::Wed,
+                Weekday::Thu,
+                Weekday::Fri,
+            ],
+            utc_hours: vec![1, 2, 3, 6, 7, 8, 9],
+            rates: TokenRates {
+                input: 540_000,
+                cache_read: 54_000,
+                cache_write: 0,
+                output: 2_200_000,
+            },
+        }],
+    });
+    write_config(&v4_path, &config).unwrap();
+    assert_eq!(load_config(&v4_path).unwrap(), config);
 }
 
 #[test]
@@ -238,7 +358,7 @@ fn allowed_models_must_be_subset_of_configured_models() {
 }
 
 #[test]
-fn v3_validation_refuses_invalid_providers_models_and_urls() {
+fn v4_validation_refuses_invalid_providers_models_and_urls() {
     // Valid HTTPS and loopback HTTP URLs (with and without credential).
     for (url, cred) in [
         ("https://api.example.com", Some("k1")),
@@ -516,6 +636,90 @@ fn v3_validation_refuses_invalid_providers_models_and_urls() {
         let mut untrimmed_effort = valid();
         edit(&mut untrimmed_effort.models[0]);
         assert_eq!(refused(&untrimmed_effort), "efforts");
+    }
+
+    // Valid PriceRow with base + overlapping bands validates (first-match-wins).
+    let mut priced = valid();
+    priced.models[0].price = Some(PriceRow {
+        base: TokenRates {
+            input: 270_000,
+            cache_read: 27_000,
+            cache_write: 0,
+            output: 1_100_000,
+        },
+        bands: vec![
+            PriceBand {
+                weekdays: vec![Weekday::Mon, Weekday::Tue],
+                utc_hours: vec![1, 2],
+                rates: TokenRates {
+                    input: 540_000,
+                    cache_read: 54_000,
+                    cache_write: 0,
+                    output: 2_200_000,
+                },
+            },
+            PriceBand {
+                weekdays: vec![Weekday::Mon],
+                utc_hours: vec![1, 3],
+                rates: TokenRates {
+                    input: 999_999,
+                    cache_read: 99_999,
+                    cache_write: 0,
+                    output: 4_444_444,
+                },
+            },
+        ],
+    });
+    assert!(priced.validate().is_ok());
+
+    let rate = TokenRates {
+        input: 123_456,
+        cache_read: 0,
+        cache_write: 0,
+        output: 654_321,
+    };
+    for bad_band in [
+        PriceBand {
+            weekdays: Vec::new(),
+            utc_hours: vec![0],
+            rates: rate.clone(),
+        },
+        PriceBand {
+            weekdays: vec![Weekday::Mon, Weekday::Mon],
+            utc_hours: vec![0],
+            rates: rate.clone(),
+        },
+        PriceBand {
+            weekdays: vec![Weekday::Mon],
+            utc_hours: Vec::new(),
+            rates: rate.clone(),
+        },
+        PriceBand {
+            weekdays: vec![Weekday::Mon],
+            utc_hours: vec![5, 5],
+            rates: rate.clone(),
+        },
+        PriceBand {
+            weekdays: vec![Weekday::Mon],
+            utc_hours: vec![24],
+            rates: rate.clone(),
+        },
+        PriceBand {
+            weekdays: vec![Weekday::Sat],
+            utc_hours: vec![255],
+            rates: rate.clone(),
+        },
+    ] {
+        let mut bad = valid();
+        bad.models[0].price = Some(PriceRow {
+            base: rate.clone(),
+            bands: vec![bad_band],
+        });
+        let err = bad.validate().unwrap_err();
+        let rendered = format!("{err} {err:?}");
+        assert!(matches!(err, ConfigError::Invalid("price")), "{rendered}");
+        assert!(!rendered.contains("123456"), "{rendered}");
+        assert!(!rendered.contains("654321"), "{rendered}");
     }
 
     let mut with_meter_model = valid();
@@ -1112,6 +1316,404 @@ fn config_add_provider_and_add_model_append_and_validate() {
 }
 
 #[test]
+fn config_init_and_add_model_price_flags() {
+    let scratch = Scratch::new();
+    let config_path = scratch.path("connector.cc");
+    let p = config_path.to_str().unwrap();
+
+    // 1. `config init` persists --price-* and repeated --price-band (covering all 7 weekdays, mixed case).
+    let made = init(
+        &scratch,
+        &http_init_flags(
+            &scratch,
+            &[
+                "--price-input",
+                "100000",
+                "--price-cache-read",
+                "10000",
+                "--price-cache-write",
+                "125000",
+                "--price-output",
+                "500000",
+                "--price-band",
+                "MON,tue,Wed:0,1:200000:20000:250000:1000000",
+                "--price-band",
+                "Thu,FRI,sat,SuN:22,23:150000:15000:0:750000",
+            ],
+        ),
+    );
+    assert!(made.status.success(), "{made:?}");
+    let loaded = load_config(&config_path).unwrap();
+    assert_eq!(
+        loaded.models[0].price,
+        Some(PriceRow {
+            base: TokenRates {
+                input: 100_000,
+                cache_read: 10_000,
+                cache_write: 125_000,
+                output: 500_000,
+            },
+            bands: vec![
+                PriceBand {
+                    weekdays: vec![Weekday::Mon, Weekday::Tue, Weekday::Wed],
+                    utc_hours: vec![0, 1],
+                    rates: TokenRates {
+                        input: 200_000,
+                        cache_read: 20_000,
+                        cache_write: 250_000,
+                        output: 1_000_000,
+                    },
+                },
+                PriceBand {
+                    weekdays: vec![Weekday::Thu, Weekday::Fri, Weekday::Sat, Weekday::Sun],
+                    utc_hours: vec![22, 23],
+                    rates: TokenRates {
+                        input: 150_000,
+                        cache_read: 15_000,
+                        cache_write: 0,
+                        output: 750_000,
+                    },
+                },
+            ],
+        })
+    );
+
+    // 2. `config add-model` persists DeepSeek off-peak base + peak band.
+    let added = run(&[
+        "config",
+        "add-model",
+        p,
+        "--model",
+        "deepseek-v3",
+        "--provider",
+        "anthropic-a",
+        "--upstream",
+        "deepseek-chat",
+        "--forced-tool-choice",
+        "without-thinking",
+        "--output-schema",
+        "none",
+        "--strict-tools",
+        "true",
+        "--price-input",
+        "270000",
+        "--price-cache-read",
+        "27000",
+        "--price-cache-write",
+        "0",
+        "--price-output",
+        "1100000",
+        "--price-band",
+        "mon,tue,wed,thu,fri:1,2,3,6,7,8,9:540000:54000:0:2200000",
+    ]);
+    assert!(added.status.success(), "{added:?}");
+    let loaded = load_config(&config_path).unwrap();
+    assert_eq!(loaded.models.len(), 2);
+    assert_eq!(
+        loaded.models[1].price,
+        Some(PriceRow {
+            base: TokenRates {
+                input: 270_000,
+                cache_read: 27_000,
+                cache_write: 0,
+                output: 1_100_000,
+            },
+            bands: vec![PriceBand {
+                weekdays: vec![
+                    Weekday::Mon,
+                    Weekday::Tue,
+                    Weekday::Wed,
+                    Weekday::Thu,
+                    Weekday::Fri,
+                ],
+                utc_hours: vec![1, 2, 3, 6, 7, 8, 9],
+                rates: TokenRates {
+                    input: 540_000,
+                    cache_read: 54_000,
+                    cache_write: 0,
+                    output: 2_200_000,
+                },
+            }],
+        })
+    );
+
+    // 3. Partial --price-*, malformed --price-band, and invalid band bounds are refused
+    // without modifying the existing document and without echoing input values.
+    let before = std::fs::read(&config_path).unwrap();
+    let base_model_args = [
+        "config",
+        "add-model",
+        p,
+        "--model",
+        "bad-price-model",
+        "--provider",
+        "anthropic-a",
+        "--upstream",
+        "u",
+        "--forced-tool-choice",
+        "never",
+        "--output-schema",
+        "native",
+        "--strict-tools",
+        "false",
+    ];
+    let bad_cases: &[(&[&str], &str)] = &[
+        // Partial base rates (each of the 4 missing or --price-band alone).
+        (
+            &[
+                "--price-cache-read",
+                "11",
+                "--price-cache-write",
+                "22",
+                "--price-output",
+                "33",
+            ],
+            "11",
+        ),
+        (
+            &[
+                "--price-input",
+                "11",
+                "--price-cache-write",
+                "22",
+                "--price-output",
+                "33",
+            ],
+            "22",
+        ),
+        (
+            &[
+                "--price-input",
+                "11",
+                "--price-cache-read",
+                "22",
+                "--price-output",
+                "33",
+            ],
+            "33",
+        ),
+        (
+            &[
+                "--price-input",
+                "11",
+                "--price-cache-read",
+                "22",
+                "--price-cache-write",
+                "33",
+            ],
+            "33",
+        ),
+        (&["--price-band", "mon:1:100:200:300:400"], "100"),
+        // Non-numeric base rate.
+        (
+            &[
+                "--price-input",
+                "canary-bad-rate",
+                "--price-cache-read",
+                "0",
+                "--price-cache-write",
+                "0",
+                "--price-output",
+                "10",
+            ],
+            "canary-bad-rate",
+        ),
+        // Malformed --price-band (wrong field count, bad day, bad hour, bad rate fields).
+        (
+            &[
+                "--price-input",
+                "1",
+                "--price-cache-read",
+                "1",
+                "--price-cache-write",
+                "1",
+                "--price-output",
+                "1",
+                "--price-band",
+                "canary-only-five:1:2:3:4",
+            ],
+            "canary-only-five",
+        ),
+        (
+            &[
+                "--price-input",
+                "1",
+                "--price-cache-read",
+                "1",
+                "--price-cache-write",
+                "1",
+                "--price-output",
+                "1",
+                "--price-band",
+                "monday:1:2:3:4:5",
+            ],
+            "monday",
+        ),
+        (
+            &[
+                "--price-input",
+                "1",
+                "--price-cache-read",
+                "1",
+                "--price-cache-write",
+                "1",
+                "--price-output",
+                "1",
+                "--price-band",
+                ":1:2:3:4:5",
+            ],
+            "2:3:4:5",
+        ),
+        (
+            &[
+                "--price-input",
+                "1",
+                "--price-cache-read",
+                "1",
+                "--price-cache-write",
+                "1",
+                "--price-output",
+                "1",
+                "--price-band",
+                "mon:canary-hour:2:3:4:5",
+            ],
+            "canary-hour",
+        ),
+        (
+            &[
+                "--price-input",
+                "1",
+                "--price-cache-read",
+                "1",
+                "--price-cache-write",
+                "1",
+                "--price-output",
+                "1",
+                "--price-band",
+                "mon:1:canary-in:3:4:5",
+            ],
+            "canary-in",
+        ),
+        (
+            &[
+                "--price-input",
+                "1",
+                "--price-cache-read",
+                "1",
+                "--price-cache-write",
+                "1",
+                "--price-output",
+                "1",
+                "--price-band",
+                "mon:1:2:canary-cr:4:5",
+            ],
+            "canary-cr",
+        ),
+        (
+            &[
+                "--price-input",
+                "1",
+                "--price-cache-read",
+                "1",
+                "--price-cache-write",
+                "1",
+                "--price-output",
+                "1",
+                "--price-band",
+                "mon:1:2:3:canary-cw:5",
+            ],
+            "canary-cw",
+        ),
+        (
+            &[
+                "--price-input",
+                "1",
+                "--price-cache-read",
+                "1",
+                "--price-cache-write",
+                "1",
+                "--price-output",
+                "1",
+                "--price-band",
+                "mon:1:2:3:4:canary-out",
+            ],
+            "canary-out",
+        ),
+        // Invalid band bounds (duplicate day, hour >= 24, duplicate hour) caught by PriceRow::validate.
+        (
+            &[
+                "--price-input",
+                "1",
+                "--price-cache-read",
+                "1",
+                "--price-cache-write",
+                "1",
+                "--price-output",
+                "1",
+                "--price-band",
+                "mon,mon:1:987654:3:4:5",
+            ],
+            "987654",
+        ),
+        (
+            &[
+                "--price-input",
+                "1",
+                "--price-cache-read",
+                "1",
+                "--price-cache-write",
+                "1",
+                "--price-output",
+                "1",
+                "--price-band",
+                "mon:24:987654:3:4:5",
+            ],
+            "987654",
+        ),
+        (
+            &[
+                "--price-input",
+                "1",
+                "--price-cache-read",
+                "1",
+                "--price-cache-write",
+                "1",
+                "--price-output",
+                "1",
+                "--price-band",
+                "mon:5,5:987654:3:4:5",
+            ],
+            "987654",
+        ),
+    ];
+    for &(extra, secret_canary) in bad_cases {
+        let mut args = base_model_args.to_vec();
+        args.extend_from_slice(extra);
+        let out = run(&args);
+        assert!(!out.status.success(), "{extra:?} unexpectedly succeeded");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains(secret_canary),
+            "error echoed input {secret_canary:?}: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read(&config_path).unwrap(),
+            before,
+            "{extra:?} modified config"
+        );
+    }
+
+    // Also verify init refuses partial price flags without writing config.
+    let init_scratch = Scratch::new();
+    let init_bad = init(
+        &init_scratch,
+        &http_init_flags(&init_scratch, &["--price-input", "12345"]),
+    );
+    assert!(!init_bad.status.success());
+    assert!(!init_scratch.path("connector.cc").exists());
+}
+
+#[test]
 fn readiness_names_failing_entry_id_and_never_leaks_secret() {
     const SECRET_1: &str = "canary-secret-value-one-73a9";
     const SECRET_2: &str = "canary-secret-value-two-88f1";
@@ -1170,10 +1772,9 @@ fn readiness_names_failing_entry_id_and_never_leaks_secret() {
 
 #[test]
 fn the_dollar_flags_are_not_flags() {
-    let dollar_flags: [&[&str]; 4] = [
+    let dollar_flags: [&[&str]; 3] = [
         &["--spend-ceiling-micro-usd", "50000000"],
         &["--spend-window-ms", "3600000"],
-        &["--price", "claude-haiku-5-5:1:1:1:1:1"],
         &["--lease-reservation-micro-usd", "5000000"],
     ];
     for extra in dollar_flags {

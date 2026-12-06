@@ -19,7 +19,9 @@ use claude_connector::{
     decode_frame, encode_frame, serve_leases,
 };
 use model_connector::{
-    CallerAdmission, LeaseScope, PlanQuota, ProviderRoutes, TransportService, UsageReadout,
+    CallerAdmission, LeaseScope, PlanQuota, PriceRow, ProviderRequest, ProviderRoutes, StopReason,
+    TokenRates, TransportAdmission, TransportInvocation, TransportKey, TransportOutcome,
+    TransportService, Usage, UsageReadout, encrypt_invocation, provider_request_sha256,
 };
 use zeroize::Zeroizing;
 
@@ -244,6 +246,25 @@ fn setup() -> Setup {
 /// A listener serving `uid` as the caller `eureka`. Peers start in invocation
 /// 1 of the configured unit.
 fn start(setup: Setup) -> Harness {
+    start_with(
+        setup,
+        ProviderRoutes::new([(MODEL.to_string(), "claude-code".to_string())]).unwrap(),
+        vec![
+            CallerAdmission::new(
+                CALLER,
+                "lease-test-connection-key",
+                1,
+                [MODEL.to_string()],
+                1,
+                65_536,
+                32_768,
+            )
+            .unwrap(),
+        ],
+    )
+}
+
+fn start_with(setup: Setup, routes: ProviderRoutes, admissions: Vec<CallerAdmission>) -> Harness {
     let units = Arc::new(FakeUnits {
         peer: Mutex::new(None),
         asked_about: Mutex::new(Vec::new()),
@@ -255,24 +276,10 @@ fn start(setup: Setup) -> Harness {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let socket = dir.join("lease.sock");
-    let service = Arc::new(Mutex::new(
-        TransportService::open(
-            &dir.join("replay.cc"),
-            ProviderRoutes::new([(MODEL.to_string(), "claude-code".to_string())]).unwrap(),
-            [CallerAdmission::new(
-                CALLER,
-                "lease-test-connection-key",
-                1,
-                [MODEL.to_string()],
-                1,
-                65_536,
-                32_768,
-            )
-            .unwrap()],
-            300_000,
-        )
-        .unwrap(),
-    ));
+    let opened =
+        TransportService::open(&dir.join("replay.cc"), routes, admissions, 300_000).unwrap();
+    let spend = opened.spend_snapshot();
+    let service = Arc::new(Mutex::new(opened));
     let tokens = Arc::new(FakeTokens {
         token: setup.token,
         reads: AtomicUsize::new(0),
@@ -282,6 +289,7 @@ fn start(setup: Setup) -> Harness {
     let listener = UnixListener::bind(&socket).unwrap();
     let serving = (
         service.clone(),
+        spend,
         quota.clone(),
         tokens.clone(),
         units.clone(),
@@ -306,6 +314,7 @@ fn start(setup: Setup) -> Harness {
             serving.1,
             serving.2,
             serving.3,
+            serving.4,
         );
     });
     let harness = Harness {
@@ -680,6 +689,122 @@ fn usage_of(answer: &Answer) -> UsageReadout {
         Some(LeaseMessage::ClaudeUsageReadout(readout)) => readout.clone(),
         other => panic!("expected a usage readout, got {other:?}"),
     }
+}
+
+#[test]
+fn a_readout_returns_live_communal_spend_rows_across_callers() {
+    let price = PriceRow {
+        base: TokenRates {
+            input: 3_000_000,
+            cache_read: 300_000,
+            cache_write: 3_750_000,
+            output: 15_000_000,
+        },
+        bands: Vec::new(),
+    };
+    let routes = ProviderRoutes::with_prices([
+        (MODEL.to_string(), "claude-code".to_string(), Some(price)),
+        (
+            "unpriced-model".to_string(),
+            "claude-code".to_string(),
+            None,
+        ),
+    ])
+    .unwrap();
+    let admissions = vec![
+        CallerAdmission::new(
+            CALLER,
+            "lease-test-connection-key",
+            1,
+            [MODEL.to_string()],
+            1,
+            65_536,
+            32_768,
+        )
+        .unwrap(),
+        CallerAdmission::new(
+            "peer-caller",
+            "peer-test-connection-key",
+            1,
+            ["unpriced-model".to_string()],
+            1,
+            65_536,
+            32_768,
+        )
+        .unwrap(),
+    ];
+    let harness = start_with(setup(), routes, admissions);
+
+    let commit_call = |caller: &str, secret: &str, req_id: &str, model: &str| {
+        let now = now_ms();
+        let req = ProviderRequest::new(req_id, "conv-communal", model, "Be brief.", 100);
+        let hash = provider_request_sha256(&req).unwrap();
+        let inv = TransportInvocation::new(caller, now + 60_000, hash, req).unwrap();
+        let key = TransportKey::from_connection_secret(secret).unwrap();
+        let env = encrypt_invocation(&inv, &key).unwrap();
+        let mut service = harness._service.lock().unwrap();
+        let TransportAdmission::Execute(claim) = service.begin(&env, now, None, 65_536).unwrap()
+        else {
+            panic!("expected execute claim for {req_id}");
+        };
+        let result = claim.call().transported(
+            Vec::new(),
+            TransportOutcome::Succeeded {
+                text: "ok".to_string(),
+                tool_calls: Vec::new(),
+                stop_reason: StopReason::EndTurn,
+                usage: Some(Usage {
+                    input_tokens: 1_000_000,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    output_tokens: 200_000,
+                    reasoning_tokens: 0,
+                }),
+            },
+        );
+        service.complete(*claim, result, 65_536).unwrap();
+    };
+
+    commit_call(CALLER, "lease-test-connection-key", "req-communal-1", MODEL);
+    commit_call(
+        "peer-caller",
+        "peer-test-connection-key",
+        "req-communal-2",
+        "unpriced-model",
+    );
+
+    let reset = now_ms() + 3_600_000;
+    harness
+        .quota
+        .observe([window("five_hour", 310, "allowed", reset)]);
+
+    let answer = read_usage(&harness);
+    assert!(answer.fds.is_empty());
+    let readout = usage_of(&answer);
+    assert_eq!(readout.plan_quota, harness.quota.snapshot().windows);
+    assert_eq!(readout.spend.len(), 2);
+
+    let eureka_row = readout
+        .spend
+        .iter()
+        .find(|row| row.caller == CALLER)
+        .expect("eureka row");
+    assert_eq!(eureka_row.model, MODEL);
+    assert_eq!(eureka_row.calls, 1);
+    // 1M * 3_000_000 / 1M + 200k * 15_000_000 / 1M = 3_000_000 + 3_000_000 = 6_000_000
+    assert_eq!(eureka_row.cost_micro_usd, 6_000_000);
+    assert_eq!(eureka_row.calls_without_price, 0);
+
+    let peer_row = readout
+        .spend
+        .iter()
+        .find(|row| row.caller == "peer-caller")
+        .expect("peer row");
+    assert_eq!(peer_row.model, "unpriced-model");
+    assert_eq!(peer_row.calls, 1);
+    assert_eq!(peer_row.cost_micro_usd, 0);
+    assert_eq!(peer_row.calls_without_price, 1);
+    assert_eq!(harness.tokens.reads.load(Ordering::SeqCst), 0);
 }
 
 #[test]
