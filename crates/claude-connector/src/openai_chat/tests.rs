@@ -1224,7 +1224,12 @@ fn strict_tools_strip_and_describe_keeps_supported_keywords_and_formats_all_cons
                 },
                 "bad_typed": {
                     "type": "string",
-                    "minLength": "bad"
+                    "minLength": "bad",
+                    "minimum": "low",
+                    "maximum": "high",
+                    "exclusiveMinimum": true,
+                    "exclusiveMaximum": false,
+                    "multipleOf": "step"
                 }
             }
         })
@@ -1296,7 +1301,7 @@ fn strict_tools_strip_and_describe_keeps_supported_keywords_and_formats_all_cons
         oai_props["bad_typed"],
         json!({
             "type": "string",
-            "description": "(minLength: \"bad\")"
+            "description": "(minLength: \"bad\") (minimum: \"low\") (maximum: \"high\") (exclusiveMinimum: true) (exclusiveMaximum: false) (multipleOf: \"step\")"
         })
     );
     // output_schema_json is never touched by strict_unsupported.
