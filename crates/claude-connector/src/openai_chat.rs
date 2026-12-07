@@ -287,12 +287,21 @@ const STRUCTURAL_KEYWORDS: &[&str] = &[
     "dependencies",
 ];
 
+const SCHEMA_MAP_KEYS: &[&str] = &["properties", "$defs", "definitions"];
+const SCHEMA_ARRAY_KEYS: &[&str] = &["prefixItems", "anyOf", "oneOf"];
+
 fn normalize_strict_schema(
     schema: &mut Value,
     tool_name: &str,
     strict_unsupported: &[String],
 ) -> Result<(), String> {
-    let Some(obj) = schema.as_object_mut() else {
+    reject_structural_keywords(schema, tool_name)?;
+    strip_and_describe_schema(schema, strict_unsupported);
+    Ok(())
+}
+
+fn reject_structural_keywords(schema: &Value, tool_name: &str) -> Result<(), String> {
+    let Some(obj) = schema.as_object() else {
         return Ok(());
     };
 
@@ -303,6 +312,45 @@ fn normalize_strict_schema(
             ));
         }
     }
+
+    for key in SCHEMA_MAP_KEYS {
+        if let Some(Value::Object(map)) = obj.get(*key) {
+            for subschema in map.values() {
+                reject_structural_keywords(subschema, tool_name)?;
+            }
+        }
+    }
+
+    if let Some(items) = obj.get("items") {
+        match items {
+            Value::Array(arr) => {
+                for subschema in arr {
+                    reject_structural_keywords(subschema, tool_name)?;
+                }
+            }
+            other => reject_structural_keywords(other, tool_name)?,
+        }
+    }
+
+    if let Some(additional) = obj.get("additionalProperties") {
+        reject_structural_keywords(additional, tool_name)?;
+    }
+
+    for key in SCHEMA_ARRAY_KEYS {
+        if let Some(Value::Array(arr)) = obj.get(*key) {
+            for subschema in arr {
+                reject_structural_keywords(subschema, tool_name)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn strip_and_describe_schema(schema: &mut Value, strict_unsupported: &[String]) {
+    let Some(obj) = schema.as_object_mut() else {
+        return;
+    };
 
     let mut clauses = Vec::new();
     for kw in strict_unsupported {
@@ -316,10 +364,10 @@ fn normalize_strict_schema(
         append_clauses(obj, &clauses);
     }
 
-    for key in ["properties", "$defs", "definitions"] {
-        if let Some(Value::Object(map)) = obj.get_mut(key) {
+    for key in SCHEMA_MAP_KEYS {
+        if let Some(Value::Object(map)) = obj.get_mut(*key) {
             for subschema in map.values_mut() {
-                normalize_strict_schema(subschema, tool_name, strict_unsupported)?;
+                strip_and_describe_schema(subschema, strict_unsupported);
             }
         }
     }
@@ -328,26 +376,24 @@ fn normalize_strict_schema(
         match items {
             Value::Array(arr) => {
                 for subschema in arr {
-                    normalize_strict_schema(subschema, tool_name, strict_unsupported)?;
+                    strip_and_describe_schema(subschema, strict_unsupported);
                 }
             }
-            other => normalize_strict_schema(other, tool_name, strict_unsupported)?,
+            other => strip_and_describe_schema(other, strict_unsupported),
         }
     }
 
     if let Some(additional) = obj.get_mut("additionalProperties") {
-        normalize_strict_schema(additional, tool_name, strict_unsupported)?;
+        strip_and_describe_schema(additional, strict_unsupported);
     }
 
-    for key in ["prefixItems", "anyOf", "oneOf"] {
-        if let Some(Value::Array(arr)) = obj.get_mut(key) {
+    for key in SCHEMA_ARRAY_KEYS {
+        if let Some(Value::Array(arr)) = obj.get_mut(*key) {
             for subschema in arr {
-                normalize_strict_schema(subschema, tool_name, strict_unsupported)?;
+                strip_and_describe_schema(subschema, strict_unsupported);
             }
         }
     }
-
-    Ok(())
 }
 
 fn describe_constraint(keyword: &str, value: &Value) -> Option<String> {

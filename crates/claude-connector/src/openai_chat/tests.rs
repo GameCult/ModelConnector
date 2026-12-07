@@ -1225,11 +1225,17 @@ fn strict_tools_strip_and_describe_keeps_supported_keywords_and_formats_all_cons
                 "bad_typed": {
                     "type": "string",
                     "minLength": "bad",
+                    "maxLength": "bad",
                     "minimum": "low",
                     "maximum": "high",
                     "exclusiveMinimum": true,
                     "exclusiveMaximum": false,
-                    "multipleOf": "step"
+                    "multipleOf": "step",
+                    "minItems": -1,
+                    "maxItems": 1.5,
+                    "uniqueItems": "yes",
+                    "pattern": 42,
+                    "format": false
                 }
             }
         })
@@ -1301,7 +1307,7 @@ fn strict_tools_strip_and_describe_keeps_supported_keywords_and_formats_all_cons
         oai_props["bad_typed"],
         json!({
             "type": "string",
-            "description": "(minLength: \"bad\") (minimum: \"low\") (maximum: \"high\") (exclusiveMinimum: true) (exclusiveMaximum: false) (multipleOf: \"step\")"
+            "description": "(minLength: \"bad\") (maxLength: \"bad\") (minimum: \"low\") (maximum: \"high\") (exclusiveMinimum: true) (exclusiveMaximum: false) (multipleOf: \"step\") (minItems: -1) (maxItems: 1.5) (uniqueItems: \"yes\") (pattern: 42) (format: false)"
         })
     );
     // output_schema_json is never touched by strict_unsupported.
@@ -1584,6 +1590,83 @@ fn strict_tools_refuses_every_structural_keyword_before_sending() {
     let (kind, message, _) = failure_of(&non_obj_outcome);
     assert_eq!(kind, FailureKind::InvalidRequest);
     assert!(message.contains("non_obj_tool"), "{message}");
+
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn strict_tools_refuses_nested_structural_keyword_even_when_container_is_in_strict_unsupported() {
+    let (url, seen) = mock(vec![]);
+    let client = backend_with_strict_unsupported(
+        url,
+        Some(KEY),
+        &[
+            "oneOf",
+            "anyOf",
+            "prefixItems",
+            "items",
+            "additionalProperties",
+            "properties",
+            "$defs",
+            "definitions",
+        ],
+    );
+    let ds = deepseek_row();
+    let cases = [
+        (
+            "allOf",
+            json!({"type": "object", "oneOf": [{"type": "object", "allOf": [{"type": "string"}]}]}),
+        ),
+        (
+            "not",
+            json!({"type": "object", "anyOf": [{"not": {"type": "null"}}]}),
+        ),
+        (
+            "if",
+            json!({"type": "array", "prefixItems": [{"if": {"type": "string"}}]}),
+        ),
+        (
+            "then",
+            json!({"type": "array", "items": {"then": {"type": "string"}}}),
+        ),
+        (
+            "else",
+            json!({"type": "array", "items": [{"else": {"type": "string"}}]}),
+        ),
+        (
+            "else",
+            json!({"type": "object", "additionalProperties": {"else": {"type": "string"}}}),
+        ),
+        (
+            "dependentRequired",
+            json!({"type": "object", "properties": {"p": {"dependentRequired": {"a": ["b"]}}}}),
+        ),
+        (
+            "dependentSchemas",
+            json!({"type": "object", "$defs": {"D": {"dependentSchemas": {"a": {"type": "object"}}}}}),
+        ),
+        (
+            "dependencies",
+            json!({"type": "object", "definitions": {"D": {"dependencies": {"a": ["b"]}}}}),
+        ),
+    ];
+
+    for (kw, schema) in cases {
+        let mut req = base_request(&ds.upstream);
+        req.tools = vec![ToolDefinition {
+            name: "container_bypass_check".to_string(),
+            description: "Should refuse before stripping".to_string(),
+            parameters_json: schema.to_string(),
+        }];
+        let (_, outcome) = client.run_model(&req, &ds);
+        let (kind, message, _) = failure_of(&outcome);
+        assert_eq!(kind, FailureKind::InvalidRequest, "{kw}: {message}");
+        assert!(
+            message.contains("container_bypass_check"),
+            "{kw}: {message}"
+        );
+        assert!(message.contains(kw), "{kw}: {message}");
+    }
 
     assert!(seen.lock().unwrap().is_empty());
 }
