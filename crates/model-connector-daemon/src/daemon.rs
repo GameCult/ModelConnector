@@ -1,4 +1,4 @@
-//! The claude-connector's configuration document and its serve verb. One typed
+//! The model-connector's configuration document and its serve verb. One typed
 //! CultCache record owns every bound and path the backend and the serve loop
 //! run with; nothing in the connector's environment, flags or JSON can change
 //! them. Validation errors name a field and never echo a value.
@@ -52,7 +52,7 @@ pub struct LeaseHolderConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
 #[cultcache(type = "gamecult.model_connector.connector_config.v4")]
-pub struct ClaudeConnectorConfig {
+pub struct ConnectorConfig {
     /// A loopback socket address.
     #[cultcache(key = 0)]
     pub listen: String,
@@ -96,7 +96,7 @@ pub struct ClaudeConnectorConfig {
 pub enum ConfigError {
     #[error("invalid configuration field {0}")]
     Invalid(&'static str),
-    #[error("the configuration store could not be read as a claude connector document")]
+    #[error("the configuration store could not be read as a model connector document")]
     Store,
     #[error("the prompt directory is not a directory owned by this process with mode 0700")]
     PromptDir,
@@ -139,7 +139,7 @@ impl From<ServeError> for ConfigError {
     }
 }
 
-impl ClaudeConnectorConfig {
+impl ConnectorConfig {
     /// The one validation: `config init`, `config add-provider`, `config add-model`,
     /// `config check`, and `serve` all pass through it. Returns the listen address.
     pub fn validate(&self) -> Result<SocketAddr, ConfigError> {
@@ -618,7 +618,7 @@ fn is_credential_name(name: &str) -> bool {
 /// Reads the document without writing: a shared snapshot of exactly one
 /// record, with the exact key, type and schema id, in canonical positional
 /// MessagePack, then validated.
-pub fn load_config(path: &Path) -> Result<ClaudeConnectorConfig, ConfigError> {
+pub fn load_config(path: &Path) -> Result<ConnectorConfig, ConfigError> {
     let store = SingleFileMessagePackBackingStore::new(path);
     let config = store
         .with_read_only_shared_snapshot(|entries| {
@@ -626,12 +626,12 @@ pub fn load_config(path: &Path) -> Result<ClaudeConnectorConfig, ConfigError> {
                 anyhow::bail!("not exactly one record");
             };
             if envelope.key != CONFIG_KEY
-                || envelope.r#type != ClaudeConnectorConfig::TYPE
-                || envelope.schema_id.as_deref() != Some(ClaudeConnectorConfig::TYPE)
+                || envelope.r#type != ConnectorConfig::TYPE
+                || envelope.schema_id.as_deref() != Some(ConnectorConfig::TYPE)
             {
                 anyhow::bail!("wrong typed envelope");
             }
-            let config: ClaudeConnectorConfig = rmp_serde::from_slice(&envelope.payload)?;
+            let config: ConnectorConfig = rmp_serde::from_slice(&envelope.payload)?;
             if rmp_serde::to_vec(&config)? != envelope.payload {
                 anyhow::bail!("not canonical positional MessagePack");
             }
@@ -643,11 +643,11 @@ pub fn load_config(path: &Path) -> Result<ClaudeConnectorConfig, ConfigError> {
 }
 
 /// Validates, then writes the document as the store's only record.
-pub fn write_config(path: &Path, config: &ClaudeConnectorConfig) -> Result<(), ConfigError> {
+pub fn write_config(path: &Path, config: &ConnectorConfig) -> Result<(), ConfigError> {
     config.validate()?;
     let mut cache = CultCache::new();
     cache
-        .register_entry_type::<ClaudeConnectorConfig>()
+        .register_entry_type::<ConnectorConfig>()
         .map_err(|_| ConfigError::Store)?;
     cache
         .add_generic_backing_store(SingleFileMessagePackBackingStore::new(path))
@@ -686,7 +686,7 @@ struct LogSink<W>(std::sync::Mutex<W>);
 impl<W: std::io::Write + Send> StderrSink for LogSink<W> {
     fn stderr_tail(&self, tail: &[u8]) {
         if let Ok(mut log) = self.0.lock() {
-            let _ = writeln!(log, "claude-connector: child stderr, {} bytes", tail.len());
+            let _ = writeln!(log, "model-connector: child stderr, {} bytes", tail.len());
         }
     }
 }
@@ -742,13 +742,13 @@ fn entry_readiness(entry: &ProviderEntry, creds_dir: Option<&Path>) -> Result<()
 /// `config check` passes exactly what `serve` will start: the prompt
 /// directory, the other directories, every entry's credential, the pin, the
 /// connection key and the frame and connection bounds. Returns the admitted callers.
-fn readiness_of(config: &ClaudeConnectorConfig) -> Result<Vec<CallerAdmission>, ConfigError> {
+fn readiness_of(config: &ConnectorConfig) -> Result<Vec<CallerAdmission>, ConfigError> {
     let creds_dir = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
     readiness_of_in(config, creds_dir.as_deref())
 }
 
 fn readiness_of_in(
-    config: &ClaudeConnectorConfig,
+    config: &ConnectorConfig,
     creds_dir: Option<&Path>,
 ) -> Result<Vec<CallerAdmission>, ConfigError> {
     config.validate()?;
@@ -766,7 +766,7 @@ fn readiness_of_in(
 /// The accounts allowed to lease, resolved to the uids the kernel will report
 /// for their connections. An account the system does not have is not ready.
 #[cfg(target_os = "linux")]
-fn lease_holders_of(config: &ClaudeConnectorConfig) -> Result<Vec<LeaseHolder>, ConfigError> {
+fn lease_holders_of(config: &ConnectorConfig) -> Result<Vec<LeaseHolder>, ConfigError> {
     config
         .lease_holders
         .iter()
@@ -786,7 +786,7 @@ fn lease_holders_of(config: &ClaudeConnectorConfig) -> Result<Vec<LeaseHolder>, 
 
 /// Peer credentials identify a lease holder only on Linux.
 #[cfg(not(target_os = "linux"))]
-fn lease_holders_of(_: &ClaudeConnectorConfig) -> Result<(), ConfigError> {
+fn lease_holders_of(_: &ConnectorConfig) -> Result<(), ConfigError> {
     Err(ConfigError::Unusable("lease_socket"))
 }
 
@@ -796,7 +796,7 @@ fn lease_holders_of(_: &ClaudeConnectorConfig) -> Result<(), ConfigError> {
 /// connector: if it stops, so does the process.
 #[cfg(target_os = "linux")]
 fn start_leases(
-    config: &ClaudeConnectorConfig,
+    config: &ConnectorConfig,
     socket: &Path,
     service: Arc<Mutex<TransportService>>,
     spend: model_connector::SpendSnapshot,
@@ -836,7 +836,7 @@ fn start_leases(
                 tokens,
                 Arc::new(SystemdUnits::system()),
             );
-            eprintln!("claude-connector: the lease listener stopped");
+            eprintln!("model-connector: the lease listener stopped");
             std::process::exit(1);
         })
         .map_err(|_| ConfigError::Serving("lease listener"))?;
@@ -844,7 +844,7 @@ fn start_leases(
 }
 
 /// Whether `serve` would start with this document and this environment.
-pub fn check_ready(config: &ClaudeConnectorConfig) -> Result<(), ConfigError> {
+pub fn check_ready(config: &ConnectorConfig) -> Result<(), ConfigError> {
     readiness_of(config).map(drop)
 }
 
@@ -856,7 +856,7 @@ pub fn serve_config(path: &Path) -> Result<(), ConfigError> {
 
 /// Maps every configured model to its configured provider entry id and optional price.
 #[cfg(any(unix, test))]
-fn routes_for(config: &ClaudeConnectorConfig) -> Result<ProviderRoutes, ConfigError> {
+fn routes_for(config: &ConnectorConfig) -> Result<ProviderRoutes, ConfigError> {
     ProviderRoutes::with_prices(config.models.iter().map(|model| {
         (
             model.id.clone(),
@@ -982,7 +982,7 @@ mod tests {
 
         const CALL: &str = include_str!("../tests/fixtures/claude-2.1.312-meter-call.jsonl");
         let dir =
-            std::env::temp_dir().join(format!("claude-connector-serve-{}", std::process::id()));
+            std::env::temp_dir().join(format!("model-connector-serve-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let at = |name: &str| dir.join(name);
         for sub in ["work", "home", "prompts", "credentials"] {
@@ -1000,7 +1000,7 @@ mod tests {
         std::fs::write(at("caller.key"), "k".repeat(48)).unwrap();
         std::fs::write(at("credentials/claude-token"), "sk-ant-oat01-fake-token").unwrap();
         std::fs::write(at("credentials/claude-handle-secret"), "s".repeat(48)).unwrap();
-        let config = ClaudeConnectorConfig {
+        let config = ConnectorConfig {
             listen: "127.0.0.1:0".to_string(),
             replay_store: at("replay.cc"),
             max_frame_bytes: 2 << 20,
@@ -1197,7 +1197,7 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let dir = std::env::temp_dir().join(format!(
-            "claude-connector-multi-messages-{}",
+            "model-connector-multi-messages-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1228,7 +1228,7 @@ mod tests {
             ..test_model(id, provider)
         };
 
-        let config = ClaudeConnectorConfig {
+        let config = ConnectorConfig {
             listen: "127.0.0.1:0".to_string(),
             replay_store: dir.join("replay.cc"),
             max_frame_bytes: 2 << 20,
@@ -1375,7 +1375,7 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let dir = std::env::temp_dir().join(format!(
-            "claude-connector-mixed-serve-{}",
+            "model-connector-mixed-serve-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1497,7 +1497,7 @@ mod tests {
             msg_reply("msg_3", "msg three"),
         ]);
 
-        let config = ClaudeConnectorConfig {
+        let config = ConnectorConfig {
             listen: "127.0.0.1:0".to_string(),
             replay_store: at("replay.cc"),
             max_frame_bytes: 2 << 20,
@@ -1776,7 +1776,7 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let dir = std::env::temp_dir().join(format!(
-            "claude-connector-serve-readiness-{}",
+            "model-connector-serve-readiness-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1786,7 +1786,7 @@ mod tests {
         let key_file = dir.join("caller.key");
         std::fs::write(&key_file, "k".repeat(48)).unwrap();
 
-        let config = ClaudeConnectorConfig {
+        let config = ConnectorConfig {
             listen: "127.0.0.1:0".to_string(),
             replay_store: dir.join("replay.cc"),
             max_frame_bytes: 2 << 20,
@@ -1902,7 +1902,7 @@ mod tests {
         let written = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         assert_eq!(
             written,
-            "claude-connector: child stderr, 28 bytes
+            "model-connector: child stderr, 28 bytes
 "
         );
         assert!(!written.contains("canary"));
@@ -1968,7 +1968,7 @@ mod tests {
         let mut priced_haiku = test_model("claude-haiku-5-5", "anthropic-primary");
         priced_haiku.price = Some(haiku_price.clone());
 
-        let config = ClaudeConnectorConfig {
+        let config = ConnectorConfig {
             listen: "127.0.0.1:0".to_string(),
             replay_store: PathBuf::from("/tmp/replay.cc"),
             max_frame_bytes: 2 << 20,
@@ -2037,7 +2037,7 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let dir = std::env::temp_dir().join(format!(
-            "claude-connector-priced-serve-{}",
+            "model-connector-priced-serve-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2091,7 +2091,7 @@ mod tests {
         let unpriced_model = test_model("m-unpriced", "msg-entry");
 
         let lease_sock = at("lease.sock");
-        let config = ClaudeConnectorConfig {
+        let config = ConnectorConfig {
             listen: "127.0.0.1:0".to_string(),
             replay_store: at("replay.cc"),
             max_frame_bytes: 2 << 20,
@@ -2320,7 +2320,7 @@ mod tests {
         const CRED_B: &str = "canary-cred-b";
 
         let dir =
-            std::env::temp_dir().join(format!("claude-connector-ready-in-{}", std::process::id()));
+            std::env::temp_dir().join(format!("model-connector-ready-in-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let creds = dir.join("creds");
         std::fs::create_dir_all(&creds).unwrap();
@@ -2329,7 +2329,7 @@ mod tests {
         std::fs::write(creds.join(CRED_A), SECRET_A).unwrap();
         std::fs::write(creds.join(CRED_B), SECRET_B).unwrap();
 
-        let config = ClaudeConnectorConfig {
+        let config = ConnectorConfig {
             listen: "127.0.0.1:0".to_string(),
             replay_store: dir.join("replay.cc"),
             max_frame_bytes: 2 << 20,
@@ -2438,7 +2438,7 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let dir =
-            std::env::temp_dir().join(format!("claude-connector-oai-serve-{}", std::process::id()));
+            std::env::temp_dir().join(format!("model-connector-oai-serve-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let creds = dir.join("creds");
         std::fs::create_dir_all(&creds).unwrap();
@@ -2503,7 +2503,7 @@ mod tests {
             ..test_model(id, provider)
         };
 
-        let config = ClaudeConnectorConfig {
+        let config = ConnectorConfig {
             listen: "127.0.0.1:0".to_string(),
             replay_store: dir.join("replay.cc"),
             max_frame_bytes: 2 << 20,

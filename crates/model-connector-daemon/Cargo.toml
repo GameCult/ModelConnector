@@ -1,6 +1,6 @@
 [package]
-name = "claude-connector"
-description = "Claude backends for the connector kit: the claude CLI on a subscription token, the Messages API on an API key"
+name = "model-connector-daemon"
+description = "Multi-provider connector daemon for GameCult minds: Anthropic Messages, OpenAI Chat Completions, and the Claude CLI subscription route"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,12 +8,11 @@ repository.workspace = true
 publish = false
 
 [[bin]]
-name = "claude-connector"
+name = "model-connector"
 path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-chrono = { version = "0.4", default-features = false }
 hmac = "0.12"
 cultcache-rs = { git = "https://github.com/GameCult/CultLib.git", rev = "a4eae9056152335662f1115f97bf35fb00ab6d23", package = "cultcache-rs" }
 model-connector = { path = "../model-connector", features = ["daemon"] }

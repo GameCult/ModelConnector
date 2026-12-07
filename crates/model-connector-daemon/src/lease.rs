@@ -52,9 +52,11 @@ pub enum LeaseMessage {
     /// holds the token, its write end closed.
     ClaudeLeaseGrant(LeaseGranted),
     ClaudeLeaseRefusal(LeaseRefused),
-    /// Asks for the plan's usage windows. Opens no lease.
+    /// Asks for communal monthly caller/model spend rows alongside the plan's
+    /// usage windows (`UsageReadout` v2). Opens no lease.
     ClaudeUsageReadoutRequest(LeaseUsageReadoutRequest),
-    /// The answer to a readout request: the cell's windows as of now, no fd.
+    /// The answer to a readout request (`UsageReadout` v2): communal monthly
+    /// caller/model spend rows alongside the cell's plan windows, no fd.
     ClaudeUsageReadout(UsageReadout),
 }
 
@@ -398,11 +400,11 @@ const READOUT_CONNECTIONS: usize = 4;
 /// Serves leases on `listener` until it fails. Each connection is one lease or
 /// one usage readout. A lease: request, then grant or refusal, then (after a
 /// grant) the hold. A readout: request, then one frame, then close; its reach
-/// is the socket's group, and it reads the plan's windows without waking the
-/// meter. A holder is the account whose uid the kernel reports for the
-/// connection, and only a process in that holder's configured unit may lease,
-/// once per caller for `PerCaller` and once per unit invocation for
-/// `PerInvocation`; no field of any message names either.
+/// is the socket's group, and it returns communal monthly spend and the plan's
+/// windows without waking the meter. A holder is the account whose uid the
+/// kernel reports for the connection, and only a process in that holder's
+/// configured unit may lease, once per caller for `PerCaller` and once per
+/// unit invocation for `PerInvocation`; no field of any message names either.
 pub fn serve_leases(
     listener: &UnixListener,
     holders: Vec<LeaseHolder>,

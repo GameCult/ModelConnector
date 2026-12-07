@@ -495,7 +495,7 @@ struct Door {
 impl Door {
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "claude-connector-door-{}-{}",
+            "model-connector-door-{}-{}",
             std::process::id(),
             DOOR_SEQUENCE.fetch_add(1, Ordering::SeqCst)
         ));
@@ -2216,7 +2216,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
-            "claude-connector-test-{}-{}",
+            "model-connector-test-{}-{}",
             std::process::id(),
             DOOR_SEQUENCE.fetch_add(1, Ordering::SeqCst)
         ));

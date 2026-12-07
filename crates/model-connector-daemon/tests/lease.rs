@@ -13,15 +13,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use claude_connector::{
-    LeaseGranted, LeaseHolder, LeaseLimits, LeaseMessage, LeaseRefusalKind, LeaseRefused,
-    LeaseRequest, LeaseUsageReadoutRequest, PeerUnit, PeerUnits, QuotaCell, TokenSource,
-    decode_frame, encode_frame, serve_leases,
-};
 use model_connector::{
     CallerAdmission, LeaseScope, PlanQuota, PriceRow, ProviderRequest, ProviderRoutes, StopReason,
     TokenRates, TransportAdmission, TransportInvocation, TransportKey, TransportOutcome,
     TransportService, Usage, UsageReadout, encrypt_invocation, provider_request_sha256,
+};
+use model_connector_daemon::{
+    LeaseGranted, LeaseHolder, LeaseLimits, LeaseMessage, LeaseRefusalKind, LeaseRefused,
+    LeaseRequest, LeaseUsageReadoutRequest, PeerUnit, PeerUnits, QuotaCell, TokenSource,
+    decode_frame, encode_frame, serve_leases,
 };
 use zeroize::Zeroizing;
 
@@ -610,9 +610,12 @@ fn a_lease_asks_the_system_about_its_holders_process_for_its_own_unit() {
 
 #[test]
 fn an_account_resolves_to_its_uid_and_a_missing_one_to_none() {
-    assert_eq!(claude_connector::user_uid("root"), Some(0));
-    assert_eq!(claude_connector::user_uid("no-such-account-4c1f9a"), None);
-    assert_eq!(claude_connector::user_uid("bad\0name"), None);
+    assert_eq!(model_connector_daemon::user_uid("root"), Some(0));
+    assert_eq!(
+        model_connector_daemon::user_uid("no-such-account-4c1f9a"),
+        None
+    );
+    assert_eq!(model_connector_daemon::user_uid("bad\0name"), None);
 }
 
 #[test]

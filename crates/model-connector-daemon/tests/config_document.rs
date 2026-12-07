@@ -1,4 +1,4 @@
-//! The claude-connector's configuration document and binary: what the
+//! The model-connector daemon's configuration document and binary: what the
 //! document accepts, what it refuses, and that older documents fail closed.
 
 use std::collections::BTreeMap;
@@ -6,14 +6,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use claude_connector::{
-    ClaudeConnectorConfig, ConfigError, EffortMap, ForcedToolChoice, LeaseHolderConfig, ModelRow,
-    OutputSchemaSupport, ProviderEntry, ProviderWire, load_config, write_config,
-};
 use cultcache_rs::{CultCache, DatabaseEntry, SingleFileMessagePackBackingStore};
 use model_connector::{
     CallerConfig, LeaseScope, MAX_IDENTITY_BYTES, PriceBand, PriceRow, ReasoningEffort, TokenRates,
     Weekday,
+};
+use model_connector_daemon::{
+    ConfigError, ConnectorConfig, EffortMap, ForcedToolChoice, LeaseHolderConfig, ModelRow,
+    OutputSchemaSupport, ProviderEntry, ProviderWire, load_config, write_config,
 };
 
 const OPUS: &str = "claude-opus-5-1";
@@ -26,7 +26,7 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "claude-connector-config-{}-{}",
+            "model-connector-config-{}-{}",
             std::process::id(),
             SEQUENCE.fetch_add(1, Ordering::SeqCst)
         ));
@@ -52,9 +52,9 @@ fn cli_provider(id: &str) -> ProviderEntry {
         wire: ProviderWire::ClaudeCodeCli {
             binary: "/opt/claude/bin/claude".into(),
             binary_sha256: [7; 32],
-            work_dir: "/var/lib/claude-connector/work".into(),
-            config_dir: "/var/lib/claude-connector/home".into(),
-            prompt_dir: "/var/lib/claude-connector/prompts".into(),
+            work_dir: "/var/lib/model-connector/work".into(),
+            config_dir: "/var/lib/model-connector/home".into(),
+            prompt_dir: "/var/lib/model-connector/prompts".into(),
             handle_secret_credential: "claude-handle-secret".to_string(),
             instance: "persona-a".to_string(),
             deadline_ms: 600_000,
@@ -97,10 +97,10 @@ fn model_row(id: &str, provider: &str) -> ModelRow {
     }
 }
 
-fn valid() -> ClaudeConnectorConfig {
-    ClaudeConnectorConfig {
+fn valid() -> ConnectorConfig {
+    ConnectorConfig {
         listen: "127.0.0.1:7443".to_string(),
-        replay_store: "/var/lib/claude-connector/replay.cc".into(),
+        replay_store: "/var/lib/model-connector/replay.cc".into(),
         max_frame_bytes: 2 << 20,
         max_connections: 8,
         socket_timeout_ms: 10_000,
@@ -112,14 +112,14 @@ fn valid() -> ClaudeConnectorConfig {
         ],
         callers: vec![CallerConfig {
             caller_runtime_id: "persona-a-caller".to_string(),
-            connection_key_file: "/etc/claude-connector/caller.key".into(),
+            connection_key_file: "/etc/model-connector/caller.key".into(),
             connection_key_epoch: 1,
             allowed_models: vec![HAIKU.to_string(), OPUS.to_string()],
             max_concurrent_requests: 4,
             max_payload_bytes: 1 << 20,
             max_output_tokens: 32_768,
         }],
-        lease_socket: Some("/run/claude-connector/lease.sock".into()),
+        lease_socket: Some("/run/model-connector/lease.sock".into()),
         lease_holders: vec![LeaseHolderConfig {
             unix_user: "agent-alice".to_string(),
             caller_id: "persona-a-caller".to_string(),
@@ -131,7 +131,7 @@ fn valid() -> ClaudeConnectorConfig {
     }
 }
 
-fn refused(config: &ClaudeConnectorConfig) -> &'static str {
+fn refused(config: &ConnectorConfig) -> &'static str {
     match config.validate() {
         Err(ConfigError::Invalid(field)) => field,
         other => panic!("expected a refusal naming a field, got {other:?}"),
@@ -182,7 +182,12 @@ fn a_dollar_era_config_is_refused_at_load() {
             )
             .unwrap();
     }
-    assert!(matches!(load_config(&path), Err(ConfigError::Store)));
+    let err = load_config(&path).unwrap_err();
+    assert!(matches!(err, ConfigError::Store), "{err:?}");
+    assert!(
+        err.to_string().contains("model connector document"),
+        "{err}"
+    );
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
@@ -211,7 +216,12 @@ fn v2_config_is_refused_at_load() {
             )
             .unwrap();
     }
-    assert!(matches!(load_config(&path), Err(ConfigError::Store)));
+    let err = load_config(&path).unwrap_err();
+    assert!(matches!(err, ConfigError::Store), "{err:?}");
+    assert!(
+        err.to_string().contains("model connector document"),
+        "{err}"
+    );
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -258,7 +268,7 @@ struct V3Config {
 #[test]
 fn v3_config_is_refused_at_load() {
     assert_eq!(
-        ClaudeConnectorConfig::TYPE,
+        ConnectorConfig::TYPE,
         "gamecult.model_connector.connector_config.v4"
     );
 
@@ -459,9 +469,9 @@ fn v4_validation_refuses_invalid_providers_models_and_urls() {
         wire: ProviderWire::ClaudeCodeCli {
             binary: "/opt/claude/bin/claude".into(),
             binary_sha256: [7; 32],
-            work_dir: "/var/lib/claude-connector/work2".into(),
-            config_dir: "/var/lib/claude-connector/home2".into(),
-            prompt_dir: "/var/lib/claude-connector/prompts2".into(),
+            work_dir: "/var/lib/model-connector/work2".into(),
+            config_dir: "/var/lib/model-connector/home2".into(),
+            prompt_dir: "/var/lib/model-connector/prompts2".into(),
             handle_secret_credential: "claude-handle-secret-2".to_string(),
             instance: "persona-b".to_string(),
             deadline_ms: 600_000,
@@ -766,7 +776,7 @@ fn v4_validation_refuses_invalid_providers_models_and_urls() {
 
 #[test]
 fn caller_bounds_are_required_nonzero() {
-    let edits: [fn(&mut ClaudeConnectorConfig); 3] = [
+    let edits: [fn(&mut ConnectorConfig); 3] = [
         |c| c.callers[0].max_concurrent_requests = 0,
         |c| c.callers[0].max_output_tokens = 0,
         |c| c.callers[0].max_payload_bytes = 0,
@@ -919,7 +929,7 @@ fn a_lease_holder_names_a_configured_caller_and_valid_unit_and_provider() {
 }
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_claude-connector"))
+    Command::new(env!("CARGO_BIN_EXE_model-connector"))
         .args(args)
         .output()
         .unwrap()
@@ -1321,7 +1331,7 @@ fn config_add_provider_and_add_model_append_and_validate() {
     std::fs::create_dir_all(&creds).unwrap();
     std::fs::write(creds.join("cred-one"), "k1").unwrap();
     std::fs::write(creds.join("ds-cred"), "k2").unwrap();
-    let check_ok = Command::new(env!("CARGO_BIN_EXE_claude-connector"))
+    let check_ok = Command::new(env!("CARGO_BIN_EXE_model-connector"))
         .args(["config", "check", p])
         .env("CREDENTIALS_DIRECTORY", &creds)
         .output()
@@ -1836,19 +1846,23 @@ fn readiness_names_failing_entry_id_and_never_leaks_secret() {
     ]);
     assert!(added.status.success(), "{added:?}");
 
-    let ok = Command::new(env!("CARGO_BIN_EXE_claude-connector"))
+    let ok = Command::new(env!("CARGO_BIN_EXE_model-connector"))
         .args(["config", "check", p])
         .env("CREDENTIALS_DIRECTORY", &creds)
         .output()
         .unwrap();
     assert!(ok.status.success(), "{ok:?}");
     let stdout = String::from_utf8_lossy(&ok.stdout);
+    assert!(
+        stdout.contains("model connector configuration is valid and ready to serve"),
+        "{stdout}"
+    );
     assert!(stdout.contains("providers: 2"), "{stdout}");
     assert!(stdout.contains("models: 1"), "{stdout}");
 
     // Remove the second entry's credential -> must fail naming `anthropic-b`, never the secret.
     std::fs::remove_file(creds.join("cred-two")).unwrap();
-    let fail = Command::new(env!("CARGO_BIN_EXE_claude-connector"))
+    let fail = Command::new(env!("CARGO_BIN_EXE_model-connector"))
         .args(["config", "check", p])
         .env("CREDENTIALS_DIRECTORY", &creds)
         .output()
@@ -1898,7 +1912,7 @@ fn add_lease_holder_and_unit_validation() {
             &scratch,
             &[
                 "--lease-socket",
-                "/run/claude-connector/lease.sock",
+                "/run/model-connector/lease.sock",
                 "--lease-user",
                 "agent-a",
                 "--unit",
@@ -2004,7 +2018,7 @@ fn add_lease_holder_and_unit_validation() {
 fn serve_and_check_refuse_a_lease_without_cli_provider() {
     let scratch = Scratch::new();
     let path = scratch.path("handmade.cc");
-    let bad = ClaudeConnectorConfig {
+    let bad = ConnectorConfig {
         providers: vec![http_provider(
             "anthropic-messages",
             "https://api.example.test",
@@ -2025,9 +2039,7 @@ fn serve_and_check_refuse_a_lease_without_cli_provider() {
     {
         // Written around write_config, which would refuse it.
         let mut cache = CultCache::new();
-        cache
-            .register_entry_type::<ClaudeConnectorConfig>()
-            .unwrap();
+        cache.register_entry_type::<ConnectorConfig>().unwrap();
         cache
             .add_generic_backing_store(SingleFileMessagePackBackingStore::new(&path))
             .unwrap();

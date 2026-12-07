@@ -15,7 +15,7 @@ use crate::config::ProviderWire;
 use crate::daemon::ConfigError;
 #[cfg(unix)]
 use crate::daemon::{
-    ClaudeConnectorConfig, backend_config_for, messages_config_for, openai_chat_config_for,
+    ConnectorConfig, backend_config_for, messages_config_for, openai_chat_config_for,
 };
 use crate::messages::MessagesBackend;
 use crate::openai_chat::OpenAiChatBackend;
@@ -38,7 +38,7 @@ pub struct RouterBackend {
 impl RouterBackend {
     #[cfg(unix)]
     pub(crate) fn from_config(
-        config: &ClaudeConnectorConfig,
+        config: &ConnectorConfig,
         cli_sink: Box<dyn StderrSink>,
     ) -> Result<Self, ConfigError> {
         config.validate()?;
@@ -604,7 +604,7 @@ mod tests {
         let caller_secret = "caller-1-secret-0123456789abcdef0123456789";
         std::fs::write(&caller_key_file, caller_secret).unwrap();
 
-        let cfg = ClaudeConnectorConfig {
+        let cfg = ConnectorConfig {
             listen: "127.0.0.1:4110".to_string(),
             replay_store: dir.join("replay.cc"),
             max_frame_bytes: 2 << 20,
@@ -804,7 +804,7 @@ mod tests {
         strict_row.strict_tools = true;
         strict_row.output_schema = OutputSchemaSupport::None;
 
-        let cfg = ClaudeConnectorConfig {
+        let cfg = ConnectorConfig {
             listen: "127.0.0.1:4111".to_string(),
             replay_store: dir.join("replay.cc"),
             max_frame_bytes: 2 << 20,

@@ -63,7 +63,7 @@ static PROMPT_FILES: AtomicU64 = AtomicU64::new(0);
 impl PromptFile {
     pub(crate) fn create(dir: &Path, instructions: &str) -> io::Result<Self> {
         let name = format!(
-            "claude-connector-prompt-{}-{}",
+            "model-connector-prompt-{}-{}",
             std::process::id(),
             PROMPT_FILES.fetch_add(1, Ordering::Relaxed)
         );
@@ -160,7 +160,7 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "claude-connector-launch-{name}-{}",
+            "model-connector-launch-{name}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

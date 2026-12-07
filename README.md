@@ -6,8 +6,8 @@ credential, so no project wires its own provider calls.
 
 The connector gates nothing in dollars. It holds the provider credentials and subscription token, lends leases, derives optional per-call micro-USD visibility on receipts, and publishes communal monthly caller/model spend alongside the plan's usage windows (`usage_readout`, `claude_usage_readout` on the lease socket, and `plan_quota` on every lease grant) for the minds to read and decide their own burn. The one usage-derived refusal is the provider's own (`ProviderRejected`), repeated until its reset.
 
-Status: the `model-connector` crate and the `claude-connector` backend crate and binary are live
-(`claude-connector serve|config|ask|lease run`), with `RouterBackend` serving `ClaudeCodeBackend`,
+Status: the `model-connector` kit crate and the `model-connector-daemon` crate and `model-connector` binary are live
+(`model-connector serve|config|ask|lease run`), with `RouterBackend` serving `ClaudeCodeBackend`,
 `MessagesBackend`, and `OpenAiChatBackend`.
 
 ## Entry points
@@ -37,11 +37,11 @@ Crate `crates/model-connector`:
   replay (a retried request is answered byte-identically and the provider runs once),
   per-call `cost_micro_usd` derivation, lock-free `SpendSnapshot` projection,
   in-flight and capacity refusals.
-- `src/serve.rs` (feature `daemon`) - `serve()`, the loopback accept loop, over the
+- `src/serve.rs` (feature `daemon`) - `serve()` and `serve_service()`, the loopback accept loops over the
   `ProviderBackend` trait. A connector binary implements `ProviderBackend` for its
-  provider and calls `serve`; the kit names no provider.
+  provider and calls `serve()` or `serve_service()`; the kit names no provider.
 
-Crate `crates/claude-connector` (library and the `claude-connector` binary that wires it to `serve`):
+Crate `crates/model-connector-daemon` (library `model_connector_daemon` and the `model-connector` binary wiring `RouterBackend` to `serve_service()` via `ConnectorConfig`):
 
 - `RouterBackend` is the connector's sole `ProviderBackend` implementation: it routes each configured `ModelRow` in the CultCache `gamecult.model_connector.connector_config.v4`
   document to its configured `ProviderEntry` (`ProviderWire::AnthropicMessages`, `ProviderWire::OpenAiChat`, or
@@ -75,11 +75,11 @@ Crate `crates/claude-connector` (library and the `claude-connector` binary that 
 
 ## Asking for one no-tools completion
 
-`claude-connector ask` is a caller of a running connector for a Mind's Self run: the prompt is all
+`model-connector ask` is a caller of a running connector for a Mind's Self run: the prompt is all
 of stdin, the answer text is stdout.
 
 ```
-claude-connector ask --caller-id ID --connection-key-file FILE --model MODEL (--system TEXT | --system-file FILE) [--endpoint HOST:PORT] [--effort low|medium|high|max] [--max-output-tokens N] [--timeout-secs N] < prompt > answer
+model-connector ask --caller-id ID --connection-key-file FILE --model MODEL (--system TEXT | --system-file FILE) [--endpoint HOST:PORT] [--effort low|medium|high|max] [--max-output-tokens N] [--timeout-secs N] < prompt > answer
 ```
 
 Defaults: endpoint `127.0.0.1:4110`, 8192 output tokens, 300 s. The key is read from the file (the
@@ -87,9 +87,13 @@ same text the connector reads for the caller; never argv or environment). There 
 no working-directory flag and no other endpoint: the request is built by `ProviderRequest::new`
 (no tools) and the model child's cwd and environment stay the connector's. Any failure (refused,
 over a cap, model not allowed, wrong key or caller, timeout, provider failure, empty answer, empty
-stdin) exits nonzero with one `claude-connector: <cause>` line on stderr and nothing on stdout;
+stdin) exits nonzero with one `model-connector: <cause>` line on stderr and nothing on stdout;
 the line never carries the key, the prompt or the provider's message. Each run uses a fresh request
-id. Code: `crates/claude-connector/src/ask.rs`; tests: `crates/claude-connector/tests/ask.rs`.
+id. Code: `crates/model-connector-daemon/src/ask.rs`; tests: `crates/model-connector-daemon/tests/ask.rs`.
+
+`model-connector lease run --socket PATH [--ttl-secs N] -- PROGRAM [ARGS...]` acquires a
+subscription-token lease on the Unix socket and delivers the token pipe on fd 3 while holding the
+socket open until the child exits (`crates/model-connector-daemon/src/lease_run.rs`).
 
 Frame arithmetic is public in `src/envelope.rs`, measured on the carriage frame: `frame_bytes_for_payload(n)` is the frame a
 caller payload bound of `n` needs, `payload_bytes_for_frame(frame)` is the largest payload bound

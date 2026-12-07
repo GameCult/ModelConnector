@@ -1,4 +1,4 @@
-//! `claude-connector ask`: one no-tools completion through a running connector.
+//! `model-connector ask`: one no-tools completion through a running connector.
 //!
 //! A thin caller over [`ConnectorClient`]. It builds a [`ProviderRequest`] with
 //! `ProviderRequest::new`, which carries no tools, and has no field, flag or
@@ -19,7 +19,7 @@ use model_connector::{
 use rand_core::{OsRng, RngCore};
 use zeroize::Zeroizing;
 
-/// The loopback endpoint a claude connector listens on.
+/// The loopback endpoint the model connector listens on.
 pub const DEFAULT_ENDPOINT: &str = "127.0.0.1:4110";
 /// The payload bound the connector's own `config init` defaults to.
 pub const PAYLOAD_BYTES: usize = 1 << 20;

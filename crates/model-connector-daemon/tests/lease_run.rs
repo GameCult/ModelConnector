@@ -1,4 +1,4 @@
-//! Integration tests for `claude-connector lease run`.
+//! Integration tests for `model-connector lease run`.
 #![cfg(target_os = "linux")]
 
 use std::io::{self, Read, Write};
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use claude_connector::{
+use model_connector_daemon::{
     LeaseGranted, LeaseMessage, LeaseRefusalKind, LeaseRefused, MAX_LEASE_FRAME_BYTES,
     decode_frame, encode_frame,
 };
@@ -154,7 +154,7 @@ exit 42
         release_flag = release_flag.display(),
     );
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_claude-connector"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_model-connector"))
         .args([
             "lease",
             "run",
@@ -225,7 +225,7 @@ fn refused_busy_and_unknown_caller_do_not_spawn() {
             handled_lender.store(true, Ordering::Release);
         });
 
-        let output = Command::new(env!("CARGO_BIN_EXE_claude-connector"))
+        let output = Command::new(env!("CARGO_BIN_EXE_model-connector"))
             .args([
                 "lease",
                 "run",
@@ -276,7 +276,7 @@ fn signal_exit_maps_to_128_plus_signal_and_bad_cli_args_fail() {
         while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
     });
 
-    let output = Command::new(env!("CARGO_BIN_EXE_claude-connector"))
+    let output = Command::new(env!("CARGO_BIN_EXE_model-connector"))
         .args([
             "lease",
             "run",
@@ -307,7 +307,7 @@ fn signal_exit_maps_to_128_plus_signal_and_bad_cli_args_fail() {
             "/bin/true",
         ],
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_claude-connector"))
+        let out = Command::new(env!("CARGO_BIN_EXE_model-connector"))
             .args(&bad)
             .output()
             .unwrap();

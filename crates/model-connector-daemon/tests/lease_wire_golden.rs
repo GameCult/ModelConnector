@@ -1,17 +1,17 @@
 //! Pins the bytes of the lease protocol v2: every frame a lease client sends
 //! or receives. The fixtures in `fixtures/lease_v2` are the contract's bytes
 //! for other implementations (Huginn's lease client vendors them and tests
-//! against the same bytes); the types in `claude_connector::lease` own the
+//! against the same bytes); the types in `model_connector_daemon::lease` own the
 //! shape. Regenerate with `LEASE_V2_REGENERATE=1`, then review the diff.
 #![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};
 
-use claude_connector::{
+use model_connector::{CallerModelSpend, PlanQuota, PlanQuotaSnapshot, UsageReadout};
+use model_connector_daemon::{
     LeaseGranted, LeaseMessage, LeaseRefusalKind, LeaseRefused, LeaseRequest,
     LeaseUsageReadoutRequest, decode_frame, encode_frame,
 };
-use model_connector::{CallerModelSpend, PlanQuota, PlanQuotaSnapshot, UsageReadout};
 
 const REGENERATE: &str = "LEASE_V2_REGENERATE";
 

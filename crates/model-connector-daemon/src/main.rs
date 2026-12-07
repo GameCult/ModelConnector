@@ -1,31 +1,32 @@
-//! The claude-connector binary.
+//! The model-connector binary.
 //!
-//!   claude-connector serve --config PATH.cc
-//!   claude-connector config init PATH.cc --flag value ...
-//!   claude-connector config add-provider PATH.cc --provider ID --wire KIND ...
-//!   claude-connector config add-model PATH.cc --model ID --provider ID --upstream NAME ...
-//!   claude-connector config add-caller PATH.cc --caller-id ID --connection-key-file F ...
-//!   claude-connector config add-lease-holder PATH.cc --lease-user U --caller-id ID --provider P --unit NAME --scope per-caller|per-invocation
-//!   claude-connector config check PATH.cc
-//!   claude-connector ask --caller-id ID --connection-key-file F --model M (--system TEXT | --system-file F) < prompt
-//!   claude-connector lease run --socket PATH [--ttl-secs N] -- PROGRAM [ARGS...]
+//!   model-connector serve --config PATH.cc
+//!   model-connector config init PATH.cc --flag value ...
+//!   model-connector config add-provider PATH.cc --provider ID --wire KIND ...
+//!   model-connector config add-model PATH.cc --model ID --provider ID --upstream NAME ...
+//!   model-connector config add-caller PATH.cc --caller-id ID --connection-key-file F ...
+//!   model-connector config add-lease-holder PATH.cc --lease-user U --caller-id ID --provider P --unit NAME --scope per-caller|per-invocation
+//!   model-connector config check PATH.cc
+//!   model-connector ask --caller-id ID --connection-key-file F --model M (--system TEXT | --system-file F) < prompt
+//!   model-connector lease run --socket PATH [--ttl-secs N] -- PROGRAM [ARGS...]
 //!
 //! `serve` takes its configuration from the typed document alone. The flags of
-//! `config init`, `add-provider`, and `add-model` exist only to author that document.
+//! `config init`, `add-provider`, `add-model`, `add-caller`, and `add-lease-holder`
+//! exist only to author that document.
 //! No message here echoes a value that was typed or stored; refusals name a field or a flag.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use claude_connector::ask::{self, AskArgs, AskError};
-use claude_connector::{
-    ClaudeConnectorConfig, ConfigError, EffortMap, ForcedToolChoice, LeaseHolderConfig,
-    MIN_SECRET_BYTES, ModelRow, OutputSchemaSupport, ProviderEntry, ProviderWire, check_ready,
-    load_config, write_config,
-};
 use model_connector::{
     CallerConfig, LeaseScope, PriceBand, PriceRow, TokenRates, Weekday, frame_bytes_for_payload,
+};
+use model_connector_daemon::ask::{self, AskArgs, AskError};
+use model_connector_daemon::{
+    ConfigError, ConnectorConfig, EffortMap, ForcedToolChoice, LeaseHolderConfig, MIN_SECRET_BYTES,
+    ModelRow, OutputSchemaSupport, ProviderEntry, ProviderWire, check_ready, load_config,
+    write_config,
 };
 
 fn main() -> ExitCode {
@@ -54,7 +55,7 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => code,
         Err(failure) => {
-            eprintln!("claude-connector: {failure}");
+            eprintln!("model-connector: {failure}");
             ExitCode::FAILURE
         }
     }
@@ -80,12 +81,12 @@ enum Failure {
     Ask(#[from] AskError),
     #[cfg(target_os = "linux")]
     #[error("{0}")]
-    LeaseRun(#[from] claude_connector::lease_run::LeaseRunError),
+    LeaseRun(#[from] model_connector_daemon::lease_run::LeaseRunError),
 }
 
 #[cfg(unix)]
 fn serve(path: &str) -> Result<(), Failure> {
-    Ok(claude_connector::serve_config(path.as_ref())?)
+    Ok(model_connector_daemon::serve_config(path.as_ref())?)
 }
 
 #[cfg(not(unix))]
@@ -96,7 +97,7 @@ fn serve(_: &str) -> Result<(), Failure> {
 fn check(path: &str) -> Result<(), Failure> {
     let config = load_config(path.as_ref())?;
     check_ready(&config)?;
-    println!("claude connector configuration is valid and ready to serve");
+    println!("model connector configuration is valid and ready to serve");
     println!("providers: {}", config.providers.len());
     println!("models: {}", config.models.len());
     println!("callers: {}", config.callers.len());
@@ -654,7 +655,7 @@ fn init(path: &str, args: &[&str]) -> Result<(), Failure> {
     let secret_file = matches!(provider.wire, ProviderWire::ClaudeCodeCli { .. })
         .then(|| flags.single.get("--handle-secret-file").map(PathBuf::from))
         .flatten();
-    let config = ClaudeConnectorConfig {
+    let config = ConnectorConfig {
         listen: flags.text("--listen")?,
         replay_store: flags.path("--replay-store")?,
         max_frame_bytes: frame_bytes_for_payload(first.max_payload_bytes),
@@ -750,7 +751,7 @@ fn run_lease(args: &[&str]) -> Result<ExitCode, Failure> {
     use std::os::unix::process::ExitStatusExt;
     use std::time::Duration;
 
-    use claude_connector::lease_run::{DEFAULT_TTL_SECS, LeaseRunArgs, lease_run};
+    use model_connector_daemon::lease_run::{DEFAULT_TTL_SECS, LeaseRunArgs, lease_run};
 
     let Some(sep) = args.iter().position(|arg| *arg == "--") else {
         return Err(Failure::Usage);
@@ -794,8 +795,7 @@ mod tests {
 
     #[test]
     fn a_secret_file_owned_by_someone_else_is_not_usable() {
-        let dir =
-            std::env::temp_dir().join(format!("claude-connector-main-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("model-connector-main-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("handle.secret");
         std::fs::write(&path, "k".repeat(64)).unwrap();

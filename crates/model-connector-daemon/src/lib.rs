@@ -1,7 +1,7 @@
-//! The Claude backend of the connector kit. [`ClaudeCodeBackend`] answers each
-//! call by driving the unmodified `claude` binary once, in print mode with
-//! stream-json in and out, with every tool, MCP server, settings source and
-//! plugin switched off. A binary wires it to [`model_connector::serve`].
+//! The multi-provider connector daemon for GameCult minds.
+//! [`RouterBackend`] serves [`MessagesBackend`], [`OpenAiChatBackend`], and
+//! [`ClaudeCodeBackend`] over [`model_connector::serve_service`], alongside an
+//! optional credential lease listener.
 
 pub mod ask;
 mod backend;
@@ -32,7 +32,7 @@ pub use config::{
 };
 pub use credential::{CredentialTokenSource, TokenSource};
 pub use daemon::{
-    ClaudeConnectorConfig, ConfigError, LeaseHolderConfig, check_ready, load_config, write_config,
+    ConfigError, ConnectorConfig, LeaseHolderConfig, check_ready, load_config, write_config,
 };
 #[cfg(unix)]
 pub use daemon::{check_prompt_dir, serve_config};

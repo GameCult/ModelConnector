@@ -210,7 +210,7 @@ pub(crate) fn start(
     let meter = Meter::new(
         cell,
         probe,
-        Box::new(|line| eprintln!("claude-connector: {line}")),
+        Box::new(|line| eprintln!("model-connector: {line}")),
     );
     std::thread::Builder::new()
         .name("claude-meter".to_string())

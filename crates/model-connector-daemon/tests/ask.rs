@@ -1,4 +1,4 @@
-//! `claude-connector ask` against a real serve loop on loopback with a scripted
+//! `model-connector ask` against a real serve loop on loopback with a scripted
 //! backend: the consumer side of the no-tools completion.
 
 use std::net::{SocketAddr, TcpListener};
@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use claude_connector::ask::{AskArgs, AskError, ask, build_invocation};
 use model_connector::*;
+use model_connector_daemon::ask::{AskArgs, AskError, ask, build_invocation};
 
 const CALLER: &str = "ask-caller";
 const KEY: &str = "ask-test-key-0123456789-abcdefghijklmnop";
@@ -108,7 +108,7 @@ struct Rig {
 fn rig(script: Script) -> Rig {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "claude-connector-ask-{}-{}",
+        "model-connector-ask-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
@@ -337,7 +337,7 @@ fn run_binary_with_key(
     stdin: &str,
     extra: &[&str],
 ) -> std::process::Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_claude-connector"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_model-connector"))
         .args(["ask", "--endpoint", &rig.endpoint.to_string()])
         .args([
             "--caller-id",
@@ -441,16 +441,16 @@ fn the_key_read_is_bounded_at_1024_bytes() {
     let path = rig.dir.join("big.key");
     write_key(&path, &vec![b'k'; 1_025], 0o600);
     assert!(matches!(
-        claude_connector::ask::read_key(&path).unwrap_err(),
+        model_connector_daemon::ask::read_key(&path).unwrap_err(),
         AskError::KeyLength
     ));
     write_key(&path, &vec![b'k'; 1_024], 0o600);
-    assert!(claude_connector::ask::read_key(&path).is_ok());
+    assert!(model_connector_daemon::ask::read_key(&path).is_ok());
 }
 
 #[test]
 fn the_instructions_file_is_capped_and_must_be_a_regular_file() {
-    use claude_connector::ask::{MAX_SYSTEM_BYTES, read_system_file};
+    use model_connector_daemon::ask::{MAX_SYSTEM_BYTES, read_system_file};
     let rig = rig(Script::Text("x"));
     let path = rig.dir.join("system.txt");
     std::fs::write(&path, vec![b's'; MAX_SYSTEM_BYTES]).unwrap();
@@ -494,7 +494,7 @@ fn the_binary_never_prints_key_bytes_for_a_bad_key_file() {
 #[test]
 fn stdin_and_stdout_failures_have_their_own_wording() {
     let rig = rig(Script::Text("x"));
-    let mut child = Command::new(env!("CARGO_BIN_EXE_claude-connector"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_model-connector"))
         .args(["ask", "--endpoint", &rig.endpoint.to_string()])
         .args(["--caller-id", CALLER, "--model", MODEL, "--system", "s"])
         .args(["--connection-key-file", rig.key_file.to_str().unwrap()])
@@ -525,7 +525,7 @@ fn stdin_and_stdout_failures_have_their_own_wording() {
 /// result, and the claude child is never started.
 #[test]
 fn t_c0_oauth_still_cli_a_tools_request_is_refused_and_no_child_starts() {
-    use claude_connector::{
+    use model_connector_daemon::{
         ChildEnv, ClaudeCodeBackend, ClaudeCodeConfig, ClaudeCodeLimits, EffortMap,
         ForcedToolChoice, ModelRow, OutputSchemaSupport, ProcessPort, RouterBackend, RunningChild,
         SessionStore, StderrSink, TokenSource,
@@ -565,7 +565,7 @@ fn t_c0_oauth_still_cli_a_tools_request_is_refused_and_no_child_starts() {
     }
 
     let dir =
-        std::env::temp_dir().join(format!("claude-connector-ask-tools-{}", std::process::id()));
+        std::env::temp_dir().join(format!("model-connector-ask-tools-{}", std::process::id()));
     for sub in ["work", "config", "prompt"] {
         std::fs::create_dir_all(dir.join(sub)).unwrap();
     }
@@ -722,7 +722,7 @@ fn the_binary_fails_loudly_with_one_stderr_line_and_empty_stdout() {
     assert!(out.stdout.is_empty());
     let err = String::from_utf8(out.stderr).unwrap();
     assert_eq!(err.trim_end().lines().count(), 1, "{err}");
-    assert!(err.starts_with("claude-connector: "));
+    assert!(err.starts_with("model-connector: "));
     assert!(!err.contains(KEY));
     // Tools, a working directory and a second endpoint are not flags.
     for flag in ["--tools", "--cwd", "--work-dir"] {
@@ -737,7 +737,7 @@ fn the_binary_fails_loudly_with_one_stderr_line_and_empty_stdout() {
 /// has not exited within five seconds (a hang is a failure, not a stuck suite).
 fn run_with_system_file(rig: &Rig, file: &std::path::Path) -> std::process::Output {
     use std::io::Write;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_claude-connector"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_model-connector"))
         .args(["ask", "--endpoint", &rig.endpoint.to_string()])
         .args(["--caller-id", CALLER, "--model", MODEL])
         .args(["--max-output-tokens", "1024"])
@@ -763,7 +763,7 @@ fn run_with_system_file(rig: &Rig, file: &std::path::Path) -> std::process::Outp
 
 #[test]
 fn the_binary_bounds_and_guards_its_system_file() {
-    use claude_connector::ask::MAX_SYSTEM_BYTES;
+    use model_connector_daemon::ask::MAX_SYSTEM_BYTES;
     let rig = rig(Script::Text("accepted"));
 
     let fifo = rig.dir.join("system.fifo");
