@@ -2053,3 +2053,193 @@ fn serve_and_check_refuse_a_lease_without_cli_provider() {
         assert!(stderr.contains("lease_socket"), "{args:?}: {stderr}");
     }
 }
+
+#[test]
+fn config_allow_model_grants_added_models_and_refuses_bad_inputs() {
+    let scratch = Scratch::new();
+    let config_path = scratch.path("connector.cc");
+    let p = config_path.to_str().unwrap();
+
+    // 1. Initialize with one model (`HAIKU`) and one caller (`persona-a-caller`).
+    let made = init(&scratch, &http_init_flags(&scratch, &[]));
+    assert!(made.status.success(), "{made:?}");
+
+    // 2. Add 2nd (`OPUS`) and 3rd (`deepseek-v3`) models.
+    for (model_id, upstream) in [
+        (OPUS, "claude-opus-upstream"),
+        ("deepseek-v3", "deepseek-chat"),
+    ] {
+        let added = run(&[
+            "config",
+            "add-model",
+            p,
+            "--model",
+            model_id,
+            "--provider",
+            "anthropic-a",
+            "--upstream",
+            upstream,
+            "--forced-tool-choice",
+            "never",
+            "--output-schema",
+            "native",
+            "--strict-tools",
+            "false",
+        ]);
+        assert!(added.status.success(), "{model_id}: {added:?}");
+    }
+
+    // Duplicate within a single `allow-model` invocation is refused without modifying config.
+    let before_dup = std::fs::read(&config_path).unwrap();
+    let dup_in_call = run(&[
+        "config",
+        "allow-model",
+        p,
+        "--caller-id",
+        "persona-a-caller",
+        "--allowed-model",
+        OPUS,
+        "--allowed-model",
+        OPUS,
+    ]);
+    assert!(!dup_in_call.status.success(), "{dup_in_call:?}");
+    assert_eq!(std::fs::read(&config_path).unwrap(), before_dup);
+    assert!(
+        !String::from_utf8_lossy(&dup_in_call.stderr).contains(OPUS),
+        "{:?}",
+        String::from_utf8_lossy(&dup_in_call.stderr)
+    );
+
+    // 3. Grant both added models to `persona-a-caller` in one call.
+    let granted = run(&[
+        "config",
+        "allow-model",
+        p,
+        "--caller-id",
+        "persona-a-caller",
+        "--allowed-model",
+        OPUS,
+        "--allowed-model",
+        "deepseek-v3",
+    ]);
+    assert!(granted.status.success(), "{granted:?}");
+
+    let loaded = load_config(&config_path).unwrap();
+    assert_eq!(
+        loaded.callers[0].allowed_models,
+        vec![
+            HAIKU.to_string(),
+            OPUS.to_string(),
+            "deepseek-v3".to_string()
+        ]
+    );
+
+    // 4. `config check` accepts the updated document.
+    std::fs::write(scratch.path("caller.key"), "k".repeat(48)).unwrap();
+    let creds = scratch.path("creds");
+    std::fs::create_dir_all(&creds).unwrap();
+    std::fs::write(creds.join("cred-one"), "k1").unwrap();
+    let check_ok = Command::new(env!("CARGO_BIN_EXE_model-connector"))
+        .args(["config", "check", p])
+        .env("CREDENTIALS_DIRECTORY", &creds)
+        .output()
+        .unwrap();
+    assert!(check_ok.status.success(), "{check_ok:?}");
+
+    // 5. Refusal cases: none modify connector.cc or echo typed caller/model/canary inputs.
+    let before = std::fs::read(&config_path).unwrap();
+    let bad_cases: &[(&[&str], &[&str])] = &[
+        // Missing --allowed-model.
+        (
+            &[
+                "config",
+                "allow-model",
+                p,
+                "--caller-id",
+                "persona-a-caller",
+            ],
+            &["persona-a-caller"],
+        ),
+        // Missing --caller-id.
+        (
+            &["config", "allow-model", p, "--allowed-model", OPUS],
+            &[OPUS],
+        ),
+        // Unknown --caller-id.
+        (
+            &[
+                "config",
+                "allow-model",
+                p,
+                "--caller-id",
+                "canary-unknown-caller",
+                "--allowed-model",
+                OPUS,
+            ],
+            &["canary-unknown-caller", OPUS],
+        ),
+        // Unknown model.
+        (
+            &[
+                "config",
+                "allow-model",
+                p,
+                "--caller-id",
+                "persona-a-caller",
+                "--allowed-model",
+                "canary-unknown-model",
+            ],
+            &["persona-a-caller", "canary-unknown-model"],
+        ),
+        // Duplicate already-allowed model.
+        (
+            &[
+                "config",
+                "allow-model",
+                p,
+                "--caller-id",
+                "persona-a-caller",
+                "--allowed-model",
+                HAIKU,
+            ],
+            &["persona-a-caller", HAIKU],
+        ),
+        // Unknown flag.
+        (
+            &[
+                "config",
+                "allow-model",
+                p,
+                "--caller-id",
+                "persona-a-caller",
+                "--allowed-model",
+                OPUS,
+                "--bogus",
+                "canary-bogus-val",
+            ],
+            &["persona-a-caller", OPUS, "canary-bogus-val"],
+        ),
+    ];
+
+    for (args, canaries) in bad_cases {
+        let out = run(args);
+        assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
+        assert_eq!(
+            std::fs::read(&config_path).unwrap(),
+            before,
+            "{args:?} modified config"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for canary in *canaries {
+            assert!(
+                !stderr.contains(canary),
+                "{args:?} leaked {canary} on stderr: {stderr}"
+            );
+            assert!(
+                !stdout.contains(canary),
+                "{args:?} leaked {canary} on stdout: {stdout}"
+            );
+        }
+    }
+}

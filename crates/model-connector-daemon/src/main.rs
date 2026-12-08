@@ -5,14 +5,15 @@
 //!   model-connector config add-provider PATH.cc --provider ID --wire KIND ...
 //!   model-connector config add-model PATH.cc --model ID --provider ID --upstream NAME ...
 //!   model-connector config add-caller PATH.cc --caller-id ID --connection-key-file F ...
+//!   model-connector config allow-model PATH.cc --caller-id ID --allowed-model M [--allowed-model M2 ...]
 //!   model-connector config add-lease-holder PATH.cc --lease-user U --caller-id ID --provider P --unit NAME --scope per-caller|per-invocation
 //!   model-connector config check PATH.cc
 //!   model-connector ask --caller-id ID --connection-key-file F --model M (--system TEXT | --system-file F) < prompt
 //!   model-connector lease run --socket PATH [--ttl-secs N] -- PROGRAM [ARGS...]
 //!
 //! `serve` takes its configuration from the typed document alone. The flags of
-//! `config init`, `add-provider`, `add-model`, `add-caller`, and `add-lease-holder`
-//! exist only to author that document.
+//! `config init`, `add-provider`, `add-model`, `add-caller`, `allow-model`, and
+//! `add-lease-holder` exist only to author that document.
 //! No message here echoes a value that was typed or stored; refusals name a field or a flag.
 
 use std::collections::BTreeMap;
@@ -44,6 +45,9 @@ fn main() -> ExitCode {
         ["config", "add-caller", path, flags @ ..] => {
             add_caller(path, flags).map(|()| ExitCode::SUCCESS)
         }
+        ["config", "allow-model", path, flags @ ..] => {
+            allow_model(path, flags).map(|()| ExitCode::SUCCESS)
+        }
         ["config", "add-lease-holder", path, flags @ ..] => {
             add_lease_holder(path, flags).map(|()| ExitCode::SUCCESS)
         }
@@ -64,7 +68,7 @@ fn main() -> ExitCode {
 #[derive(Debug, thiserror::Error)]
 enum Failure {
     #[error(
-        "usage: serve --config PATH | config init PATH --flag value ... | config add-provider PATH --flag value ... | config add-model PATH --flag value ... | config add-caller PATH --flag value ... | config add-lease-holder PATH --flag value ... | config check PATH | ask --caller-id ID --connection-key-file FILE --model MODEL (--system TEXT | --system-file FILE) [--endpoint HOST:PORT] [--effort low|medium|high|max] [--max-output-tokens N] [--timeout-secs N] | lease run --socket PATH [--ttl-secs N] -- PROGRAM [ARGS...] (prompt on stdin, answer on stdout) (check reads the credentials from the environment it runs in: run it in the unit's environment)"
+        "usage: serve --config PATH | config init PATH --flag value ... | config add-provider PATH --flag value ... | config add-model PATH --flag value ... | config add-caller PATH --flag value ... | config allow-model PATH --flag value ... | config add-lease-holder PATH --flag value ... | config check PATH | ask --caller-id ID --connection-key-file FILE --model MODEL (--system TEXT | --system-file FILE) [--endpoint HOST:PORT] [--effort low|medium|high|max] [--max-output-tokens N] [--timeout-secs N] | lease run --socket PATH [--ttl-secs N] -- PROGRAM [ARGS...] (prompt on stdin, answer on stdout) (check reads the credentials from the environment it runs in: run it in the unit's environment)"
     )]
     Usage,
     #[error(transparent)]
@@ -727,6 +731,27 @@ fn add_caller(path: &str, args: &[&str]) -> Result<(), Failure> {
         .map(|caller| caller.max_concurrent_requests)
         .sum();
     config.max_connections = config.max_connections.max(slots);
+    write_config(path.as_ref(), &config)?;
+    Ok(())
+}
+
+/// Grants one or more configured models to an existing caller.
+fn allow_model(path: &str, args: &[&str]) -> Result<(), Failure> {
+    let flags = Flags::parse(args, &[&["--caller-id"]], &["--allowed-model"])?;
+    let caller_id = flags.text("--caller-id")?;
+    let models = flags.list("--allowed-model");
+    if models.is_empty() {
+        return Err(Failure::Missing("--allowed-model"));
+    }
+    let mut config = load_config(path.as_ref())?;
+    let Some(caller) = config
+        .callers
+        .iter_mut()
+        .find(|caller| caller.caller_runtime_id == caller_id)
+    else {
+        return Err(Failure::Malformed("--caller-id"));
+    };
+    caller.allowed_models.extend_from_slice(models);
     write_config(path.as_ref(), &config)?;
     Ok(())
 }
